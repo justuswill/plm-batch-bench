@@ -1,0 +1,33 @@
+\documentclass[border=6pt]{standalone}
+\usepackage{booktabs,multirow,xcolor,threeparttable}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\renewcommand{\arraystretch}{1.25}
+\begin{document}
+
+\begin{threeparttable}
+\begin{tabular}{llrrrrrr}
+\toprule
+& & \multicolumn{6}{c}{concurrent users} \\
+\cmidrule(l){3-8}
+context & mode & 1 & 4 & 16 & 64 & 256 & 1024 \\
+\midrule
+\multirow{2}{*}{1k} & AR & \shortstack{431\\[-1pt]\scriptsize\textcolor{gray}{2.3 ms}} & \shortstack{1,652\\[-1pt]\scriptsize\textcolor{gray}{2.4 ms}} & \shortstack{5,868\\[-1pt]\scriptsize\textcolor{gray}{2.7 ms}} & \shortstack{16,081\\[-1pt]\scriptsize\textcolor{gray}{4.0 ms}} & \shortstack{28,322\\[-1pt]\scriptsize\textcolor{gray}{9.0 ms}} & \shortstack{32,561\\[-1pt]\scriptsize\textcolor{gray}{31.4 ms}} \\
+ & PLM & \shortstack{426\\[-1pt]\scriptsize\textcolor{gray}{11.3 ms}} & \shortstack{1,382\\[-1pt]\scriptsize\textcolor{gray}{14.0 ms}} & \shortstack{2,245\\[-1pt]\scriptsize\textcolor{gray}{34.4 ms}} & \shortstack{2,914\\[-1pt]\scriptsize\textcolor{gray}{106.0 ms}} & \shortstack{3,050\\[-1pt]\scriptsize\textcolor{gray}{234.5 ms}} & \shortstack{3,039\\[-1pt]\scriptsize\textcolor{gray}{235.4 ms}} \\
+\midrule
+\multirow{2}{*}{4k} & AR & \shortstack{431\\[-1pt]\scriptsize\textcolor{gray}{2.3 ms}} & \shortstack{1,591\\[-1pt]\scriptsize\textcolor{gray}{2.5 ms}} & \shortstack{4,823\\[-1pt]\scriptsize\textcolor{gray}{3.3 ms}} & \shortstack{9,770\\[-1pt]\scriptsize\textcolor{gray}{6.6 ms}} & \shortstack{13,038\\[-1pt]\scriptsize\textcolor{gray}{19.6 ms}} & \textcolor{gray}{--} \\
+ & PLM & \shortstack{286\\[-1pt]\scriptsize\textcolor{gray}{16.9 ms}} & \shortstack{781\\[-1pt]\scriptsize\textcolor{gray}{24.7 ms}} & \shortstack{1,478\\[-1pt]\scriptsize\textcolor{gray}{52.2 ms}} & \shortstack{1,890\\[-1pt]\scriptsize\textcolor{gray}{163.4 ms}} & \shortstack{1,973\\[-1pt]\scriptsize\textcolor{gray}{362.5 ms}} & \textcolor{gray}{--} \\
+\midrule
+\multirow{2}{*}{16k} & AR & \shortstack{394\\[-1pt]\scriptsize\textcolor{gray}{2.5 ms}} & \shortstack{1,229\\[-1pt]\scriptsize\textcolor{gray}{3.3 ms}} & \shortstack{2,661\\[-1pt]\scriptsize\textcolor{gray}{6.0 ms}} & \shortstack{3,439\\[-1pt]\scriptsize\textcolor{gray}{18.6 ms}} & \textcolor{gray}{--} & \textcolor{gray}{--} \\
+ & PLM & \shortstack{358\\[-1pt]\scriptsize\textcolor{gray}{13.5 ms}} & \shortstack{315\\[-1pt]\scriptsize\textcolor{gray}{61.3 ms}} & \shortstack{530\\[-1pt]\scriptsize\textcolor{gray}{145.6 ms}} & \shortstack{607\\[-1pt]\scriptsize\textcolor{gray}{508.3 ms}} & \textcolor{gray}{--} & \textcolor{gray}{--} \\
+\midrule
+\multirow{2}{*}{64k} & AR & \shortstack{313\\[-1pt]\scriptsize\textcolor{gray}{3.2 ms}} & \shortstack{685\\[-1pt]\scriptsize\textcolor{gray}{5.8 ms}} & \shortstack{881\\[-1pt]\scriptsize\textcolor{gray}{18.2 ms}} & \textcolor{gray}{--} & \textcolor{gray}{--} & \textcolor{gray}{--} \\
+ & PLM & \shortstack{157\\[-1pt]\scriptsize\textcolor{gray}{30.7 ms}} & \shortstack{91\\[-1pt]\scriptsize\textcolor{gray}{211.2 ms}} & \shortstack{143\\[-1pt]\scriptsize\textcolor{gray}{539.9 ms}} & \textcolor{gray}{--} & \textcolor{gray}{--} & \textcolor{gray}{--} \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item[] Decode tokens/s over all users, with ms per call (one engine step) beneath. 1.3B, fp16, one GH200.
+\item[] PLM: $k=10$, relaxed acceptance, 4.83 tokens/call drawn from the post-trained 1.3B's histogram, with the real verify decode and acceptance test computed every round. Past 149 users a call holds 149 rounds (token budget 16384 / width 110) and users take turns. A dash: the KV cache cannot hold that many users.
+\end{tablenotes}
+\end{threeparttable}
+\end{document}

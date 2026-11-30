@@ -32,11 +32,13 @@ class PTPModelState(DefaultModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         config = model.config
         self.text_vocab_size = int(config.text_vocab_size)
-        self.masked_aux_value = int(config.auxiliary_scheme["masked_value"])
+        self.num_aux_tokens = int(config.num_aux_tokens)
+        self.scheme = model.auxiliary_scheme
         self._inputs_embeds = torch.zeros(self.max_num_tokens, int(config.hidden_size), dtype=self.dtype, device=device)
         self._positions = torch.zeros(self.max_num_tokens, dtype=torch.int64, device=device)
-        generator = torch.Generator(device=device).manual_seed(int(config.auxiliary_scheme.get("seed", 0)))
-        self.aux_stream = torch.randint(self.masked_aux_value, (AUX_STREAM_LENGTH,), device=device, generator=generator)
+        # Every request draws the same auxiliary stream, indexed by its own output position, as the real runtime does.
+        generator = torch.Generator(device=device).manual_seed(int(getattr(config, "auxiliary_seed", 0)))
+        self.aux_stream = self.scheme.sample_prior((AUX_STREAM_LENGTH,), device=device, generator=generator)
         self.k: int | None = None
         self.request_states: dict[int, RoundState] = {}
         self.request_index_of: dict[str, int] = {}
@@ -58,7 +60,7 @@ class PTPModelState(DefaultModelState):
         if self.full_prefix:
             patches.mark_full_prefix_blocks()
         self._attach_mask(self.batched_mask.set_rows([0], {}))
-        round_sampler = RoundSampler(sampler, active_plan(), AcceptanceOverride(self.k, self.device), self.text_vocab_size)
+        round_sampler = RoundSampler(sampler, self.model, active_plan(), AcceptanceOverride(self.k, self.device), self.aux_stream)
         return PrefillSampler(sampler, round_sampler), round_sampler
 
     def prepare_inputs(self, input_batch: InputBatch, req_states: RequestState) -> dict[str, Any]:
@@ -84,7 +86,7 @@ class PTPModelState(DefaultModelState):
         return steps
 
     def _prepare_plain_tokens(self, input_batch: InputBatch, num_tokens: int, padded: int) -> None:
-        self._inputs_embeds[:num_tokens].copy_(self._embed(input_batch.input_ids[:num_tokens], torch.full((num_tokens,), self.masked_aux_value, device=self.device)))
+        self._inputs_embeds[:num_tokens].copy_(self._embed(input_batch.input_ids[:num_tokens], torch.zeros(num_tokens, dtype=torch.long, device=self.device)))
         self._positions[:padded].copy_(input_batch.positions[:padded])
 
     def _prepare_rounds(self, input_batch: InputBatch, steps: list[RequestStep] | None) -> None:
@@ -108,18 +110,18 @@ class PTPModelState(DefaultModelState):
         rows = on_device([step.row for step in group], self.device)
         bases = torch.stack([step.state.base_t for step in group]).repeat_interleave(width)
         rel_aux = layout.rel_aux.repeat(count)
-        values = torch.where(rel_aux < 0, self.masked_aux_value, self.aux_stream[(bases + rel_aux) % AUX_STREAM_LENGTH])
+        values = torch.where(rel_aux < 0, self.scheme.masked_value, self.aux_stream[(bases + rel_aux) % AUX_STREAM_LENGTH])
         self._inputs_embeds.index_copy_(0, tokens, self._embed(input_batch.input_ids[tokens], values))
         self._positions.index_copy_(0, tokens, layout.rel_positions.repeat(count) + self.batched_mask.offset[rows].repeat_interleave(width))
 
     def _embed(self, input_ids: torch.Tensor, aux_values: torch.Tensor) -> torch.Tensor:
-        """Token embeddings, with the auxiliary vector at placeholder ids.
+        """Token embeddings, with the scheme's auxiliary vector at placeholder ids.
 
         Clamped rather than branched on: capture must bind this path, and dummy runs reach it with garbage ids.
         """
-        aux_mask = input_ids >= self.text_vocab_size
+        aux_mask = (input_ids >= self.text_vocab_size) & (input_ids < self.text_vocab_size + self.num_aux_tokens)
         token_embeds = self.model.embed_input_ids(input_ids.masked_fill(aux_mask, 0).clamp(0, self.text_vocab_size - 1))
-        aux_embeds = self.model.auxiliary_embedding(aux_values.clamp(0, self.masked_aux_value))
+        aux_embeds = self.scheme.embed(input_ids, aux_values.clamp(min=0), aux_mask)
         return torch.where(aux_mask[:, None], aux_embeds.to(token_embeds.dtype), token_embeds)
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:

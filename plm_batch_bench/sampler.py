@@ -1,11 +1,14 @@
-"""PTP's round end in place of vLLM's rejection sampler, with acceptance drawn instead of decided.
+"""PTP's round end in place of vLLM's rejection sampler, with the accept count drawn instead of decided.
 
-The real model reads its verify rows through the auxiliary decode and accepts a proposal that matches it.
-Here every row is read with a plain argmax and ``num_correct`` comes from ``AcceptanceOverride``: the round's
-shape, KV rollback and emitted-token count are the real ones, while the tokens themselves are meaningless.
+Every round runs the real round end: the auxiliary decode of each user's verify rows, the acceptance test
+against its pending chain (exact match, or the relaxed nucleus test), and the argmax of every hypothesis row.
+Only its outcome, ``num_correct``, is then replaced by a draw from ``AcceptanceOverride``. So the round's
+shape, compute, KV rollback and emitted-token count are the real ones, while the tokens mean nothing.
 """
 
 from __future__ import annotations
+
+import os
 
 import numpy as np
 import torch
@@ -14,15 +17,21 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from .acceptance import AcceptanceOverride
 from .batched import BatchPlan, RequestStep, StepKind
 from .device_copy import on_device
-from .round import record_rounds
+from .round import AUX_STREAM_LENGTH, record_rounds
+
+NUCLEUS_ENV = "PLM_NUCLEUS_THRESHOLD"
 
 
 class RoundSampler:
-    def __init__(self, sampler, plan: BatchPlan, acceptance: AcceptanceOverride, text_vocab_size: int) -> None:
+    def __init__(self, sampler, model, plan: BatchPlan, acceptance: AcceptanceOverride, aux_stream: torch.Tensor) -> None:
         self.sampler = sampler
+        self.model = model
         self.plan = plan
         self.acceptance = acceptance
-        self.text_vocab_size = text_vocab_size
+        self.aux_stream = aux_stream
+        self.text_vocab_size = int(model.config.text_vocab_size)
+        threshold = os.environ.get(NUCLEUS_ENV)
+        self.nucleus_threshold = float(threshold) if threshold else None
 
     def __call__(self, logits: torch.Tensor, input_batch, draft_logits=None) -> SamplerOutput:
         if self.plan.steps is None:
@@ -30,7 +39,9 @@ class RoundSampler:
         return self.sample_batch(logits, input_batch, self.plan.steps)
 
     def sample_batch(self, logits: torch.Tensor, input_batch, steps: list[RequestStep]) -> SamplerOutput:
-        argmax = logits[:, : self.text_vocab_size].argmax(dim=-1)
+        hidden = self.model.take_hidden_states()
+        logits = logits[:, : self.text_vocab_size]
+        argmax = logits.argmax(dim=-1)
         bounds = input_batch.cu_num_logits_np
         output = _BatchOutput(len(steps), int(np.diff(bounds).max()), logits.device)
         rounds: dict[int, list[RequestStep]] = {}
@@ -44,31 +55,58 @@ class RoundSampler:
                 start = int(bounds[step.row])
                 output.emit(step.row, argmax[start : start + 1], int(bounds[step.row + 1]) - start)
         for group in rounds.values():
-            self._rounds(group, argmax, bounds, output)
+            self._rounds(group, logits, hidden, argmax, bounds, output)
         if first_rows:
-            self._first_rows(first_rows, argmax, bounds, output)
+            self._first_rows(first_rows, logits, hidden, bounds, output)
         return output.sampler_output()
 
-    def _rounds(self, group: list[RequestStep], argmax: torch.Tensor, bounds, output: "_BatchOutput") -> None:
+    def _rounds(self, group: list[RequestStep], logits: torch.Tensor, hidden: torch.Tensor, argmax: torch.Tensor, bounds, output: "_BatchOutput") -> None:
         states = [step.state for step in group]
-        n_hyp, width, device = states[0].n_hyp, states[0].width, argmax.device
+        n_hyp, width, device = states[0].n_hyp, states[0].width, logits.device
         starts = on_device([int(bounds[step.row]) for step in group], device)
-        verify_tokens = argmax[starts[:, None] + torch.arange(n_hyp, device=device)]
+        verify_index = (starts[:, None] + torch.arange(n_hyp, device=device)).flatten()
         hyp_tokens = argmax[starts[:, None] + torch.arange(n_hyp, width, device=device)]
+        verify_logits = logits[verify_index]
+        verify_tokens = self._decode(verify_logits, hidden[verify_index], self._verify_aux(states, n_hyp)).view(len(group), n_hyp)
         pending = torch.stack([state.pending for state in states])
+        accepted = self._accepted(verify_logits.view(len(group), n_hyp, -1), verify_tokens, pending)
+        # The model's own decision, computed for its cost exactly as the real round computes it, then replaced by the draw.
+        accepted.to(torch.int64).cumprod(dim=1).sum(dim=1)
         num_correct = self.acceptance.num_correct(len(group), n_hyp)
         # Emitted before recording: ``pending`` views the buffers record_rounds overwrites.
         output.emit_rounds([step.row for step in group], pending, verify_tokens, num_correct, width)
         record_rounds(states, hyp_tokens, num_correct)
 
-    def _first_rows(self, group: list[RequestStep], argmax: torch.Tensor, bounds, output: "_BatchOutput") -> None:
-        """A finished prefill, or a round vLLM cut short: one token from the first row, and a fresh chain."""
-        first = on_device([int(bounds[step.row]) for step in group], argmax.device)
-        output.emit_first([step.row for step in group], argmax[first], [int(bounds[step.row + 1] - bounds[step.row]) for step in group])
-        torch._foreach_add_([step.state.base_t for step in group], 1)
-        for step in group:
-            step.state.drop_chain()
-            step.state.awaiting_prefill = False
+    def _verify_aux(self, states: list, n_hyp: int) -> torch.Tensor:
+        """Verify row ``i`` of a request reads the auxiliary of the output position it decodes."""
+        bases = torch.stack([state.base_t for state in states])
+        return self.aux_stream[(bases[:, None] + torch.arange(n_hyp, device=bases.device)).flatten() % AUX_STREAM_LENGTH]
+
+    def _decode(self, logits: torch.Tensor, hidden: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+        """The auxiliary decode: the token each row's auxiliary was drawn for, under the checkpoint's scheme."""
+        weight = self.model.lm_head.weight[: self.text_vocab_size]
+        return self.model.auxiliary_scheme.decode_unmasked(logits, hidden, weight, values)
+
+    def _accepted(self, verify_logits: torch.Tensor, verify_tokens: torch.Tensor, pending: torch.Tensor) -> torch.Tensor:
+        """``[requests, n_hyp - 1]``: the pending token matches the verify decode, or (relaxed) lies inside its nucleus."""
+        accepted = verify_tokens[:, :-1] == pending
+        if self.nucleus_threshold is not None:
+            probs = torch.softmax(verify_logits[:, :-1].float(), dim=-1)
+            own = probs.gather(2, pending[..., None])
+            mass_ahead = (probs * (probs > own)).sum(dim=-1)
+            accepted = accepted | (mass_ahead < self.nucleus_threshold) | (own.squeeze(-1) >= probs.amax(dim=-1))
+        return accepted
+
+    def _first_rows(self, group: list[RequestStep], logits: torch.Tensor, hidden: torch.Tensor, bounds, output: "_BatchOutput") -> None:
+        """A finished prefill, or a round vLLM cut short: the first row's decode, and a fresh chain."""
+        states = [step.state for step in group]
+        first = on_device([int(bounds[step.row]) for step in group], logits.device)
+        tokens = self._decode(logits[first], hidden[first], self._verify_aux(states, 1))
+        output.emit_first([step.row for step in group], tokens, [int(bounds[step.row + 1] - bounds[step.row]) for step in group])
+        torch._foreach_add_([state.base_t for state in states], 1)
+        for state in states:
+            state.drop_chain()
+            state.awaiting_prefill = False
 
 
 class PrefillSampler:
