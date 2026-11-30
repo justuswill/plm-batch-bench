@@ -1,0 +1,55 @@
+{
+ "args": {
+  "model": "/iopsstor/scratch/cscs/jcwill/plm-batch-bench/models/plm-1.3b",
+  "k": "10",
+  "tokens_per_call": "/iopsstor/scratch/cscs/jcwill/plm-batch-bench/histograms/plm-1.3b-sft-relaxed-k10.json",
+  "ar": "False",
+  "users": "[1, 4, 16, 64, 256, 1024]",
+  "prompt_length": "65536",
+  "generate": "128",
+  "token_budget": "16384",
+  "max_num_seqs": "1024",
+  "block_size": "64",
+  "dtype": "float16",
+  "gpu_memory_utilization": "0.9",
+  "eager": "False",
+  "out": "results/sweep-4075160/ptp-k10-s65536.json"
+ },
+ "kv_capacity_users": 27,
+ "expected_tokens_per_call": 4.825329666455116,
+ "rows": [
+  {
+   "users": 1,
+   "seconds": 0.7047192200043355,
+   "tokens_per_second": 189.04675571505476,
+   "per_user_tokens_per_second": 189.04675571505476,
+   "e2e_tokens_per_second": 181.63262242118574,
+   "tokens_per_call": 5.7727272727272725,
+   "ms_per_call": 30.535976409076035,
+   "mean_ttft_ms": 32.56797790527344,
+   "preemptions": 0
+  },
+  {
+   "users": 4,
+   "seconds": 6.285587835001934,
+   "tokens_per_second": 81.87399830733443,
+   "per_user_tokens_per_second": 22.05757901186229,
+   "e2e_tokens_per_second": 81.4561841215353,
+   "tokens_per_call": 4.308333333333334,
+   "ms_per_call": 195.32213082026664,
+   "mean_ttft_ms": 76.89684629440308,
+   "preemptions": 0
+  },
+  {
+   "users": 16,
+   "seconds": 15.64514591799525,
+   "tokens_per_second": 132.2115928015533,
+   "per_user_tokens_per_second": 8.895649628472897,
+   "e2e_tokens_per_second": 130.9032214039221,
+   "tokens_per_call": 4.6547884187082404,
+   "ms_per_call": 523.265709994844,
+   "mean_ttft_ms": 255.70763647556305,
+   "preemptions": 0
+  }
+ ]
+}

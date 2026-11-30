@@ -1,0 +1,70 @@
+{
+ "args": {
+  "model": "/iopsstor/scratch/cscs/jcwill/plm-batch-bench/models/plm-1.3b",
+  "k": "10",
+  "tokens_per_call": "/iopsstor/scratch/cscs/jcwill/plm-batch-bench/histograms/plm-1.3b-sft-relaxed-k10.json",
+  "ar": "True",
+  "users": "[1, 4, 16, 64, 256, 1024]",
+  "prompt_length": "16384",
+  "generate": "128",
+  "token_budget": "16384",
+  "max_num_seqs": "1024",
+  "block_size": "64",
+  "dtype": "float16",
+  "gpu_memory_utilization": "0.9",
+  "eager": "False",
+  "out": "results/sweep-4075530/ar-s16384.json"
+ },
+ "kv_capacity_users": 108,
+ "expected_tokens_per_call": 1.0,
+ "rows": [
+  {
+   "users": 1,
+   "seconds": 0.34152000199537724,
+   "tokens_per_second": 381.14276310621165,
+   "per_user_tokens_per_second": 381.14276310621165,
+   "e2e_tokens_per_second": 374.7950317760088,
+   "tokens_per_call": 1.0,
+   "expected_tokens_per_second": 381.14276310621165,
+   "ms_per_call": 2.6236888032459733,
+   "mean_ttft_ms": 8.146524429321289,
+   "preemptions": 0
+  },
+  {
+   "users": 4,
+   "seconds": 0.4379908569972031,
+   "tokens_per_second": 1196.0718598481471,
+   "per_user_tokens_per_second": 299.0179649620368,
+   "e2e_tokens_per_second": 1168.9741733656087,
+   "tokens_per_call": 1.0,
+   "expected_tokens_per_second": 1196.0718598481471,
+   "ms_per_call": 3.3442806693134965,
+   "mean_ttft_ms": 12.039721012115479,
+   "preemptions": 0
+  },
+  {
+   "users": 16,
+   "seconds": 0.8239843530027429,
+   "tokens_per_second": 2622.028303651045,
+   "per_user_tokens_per_second": 163.8767689781903,
+   "e2e_tokens_per_second": 2485.484090246047,
+   "tokens_per_call": 1.0,
+   "expected_tokens_per_second": 2622.028303651045,
+   "ms_per_call": 6.102146181153266,
+   "mean_ttft_ms": 42.98868775367737,
+   "preemptions": 0
+  },
+  {
+   "users": 64,
+   "seconds": 2.52002721100871,
+   "tokens_per_second": 3463.3374731737363,
+   "per_user_tokens_per_second": 54.11464801833963,
+   "e2e_tokens_per_second": 3250.7585490400033,
+   "tokens_per_call": 1.0,
+   "expected_tokens_per_second": 3463.3374731737363,
+   "ms_per_call": 18.479284937067256,
+   "mean_ttft_ms": 147.25587517023087,
+   "preemptions": 0
+  }
+ ]
+}

@@ -1,0 +1,77 @@
+{
+ "args": {
+  "model": "/iopsstor/scratch/cscs/jcwill/plm-batch-bench/models/plm-1.3b",
+  "k": "10",
+  "tokens_per_call": "/iopsstor/scratch/cscs/jcwill/plm-batch-bench/histograms/plm-1.3b-sft-relaxed-k10.json",
+  "ar": "False",
+  "users": "[1, 4, 16, 64, 256, 1024]",
+  "prompt_length": "4096",
+  "generate": "128",
+  "token_budget": "16384",
+  "max_num_seqs": "1024",
+  "block_size": "64",
+  "dtype": "float16",
+  "gpu_memory_utilization": "0.9",
+  "eager": "False",
+  "out": "results/sweep-4075160/ptp-k10-s4096.json"
+ },
+ "kv_capacity_users": 400,
+ "expected_tokens_per_call": 4.825329666455116,
+ "rows": [
+  {
+   "users": 1,
+   "seconds": 0.22220841200032737,
+   "tokens_per_second": 621.4296025325076,
+   "per_user_tokens_per_second": 621.4296025325076,
+   "e2e_tokens_per_second": 576.0357983198738,
+   "tokens_per_call": 5.7727272727272725,
+   "ms_per_call": 9.28943077253114,
+   "mean_ttft_ms": 17.499685287475586,
+   "preemptions": 0
+  },
+  {
+   "users": 4,
+   "seconds": 0.751429754003766,
+   "tokens_per_second": 694.4027576829955,
+   "per_user_tokens_per_second": 199.6029027638293,
+   "e2e_tokens_per_second": 681.3677489771505,
+   "tokens_per_call": 4.308333333333334,
+   "ms_per_call": 21.58452243768702,
+   "mean_ttft_ms": 19.23614740371704,
+   "preemptions": 0
+  },
+  {
+   "users": 16,
+   "seconds": 2.164936265995493,
+   "tokens_per_second": 964.031327910294,
+   "per_user_tokens_per_second": 63.958270136854615,
+   "e2e_tokens_per_second": 945.9862778261868,
+   "tokens_per_call": 4.6547884187082404,
+   "ms_per_call": 72.77852275785702,
+   "mean_ttft_ms": 54.58824336528778,
+   "preemptions": 0
+  },
+  {
+   "users": 64,
+   "seconds": 4.788994893999188,
+   "tokens_per_second": 1762.7207379108063,
+   "per_user_tokens_per_second": 30.47112962548498,
+   "e2e_tokens_per_second": 1710.588585146524,
+   "tokens_per_call": 4.717919728660259,
+   "ms_per_call": 154.83245244424273,
+   "mean_ttft_ms": 168.82071644067764,
+   "preemptions": 0
+  },
+  {
+   "users": 256,
+   "seconds": 17.94751274400187,
+   "tokens_per_second": 1882.1691361146682,
+   "per_user_tokens_per_second": 10.766564748523283,
+   "e2e_tokens_per_second": 1825.7683093692856,
+   "tokens_per_call": 4.695750388253565,
+   "ms_per_call": 436.14193551361154,
+   "mean_ttft_ms": 640.5719136819243,
+   "preemptions": 0
+  }
+ ]
+}

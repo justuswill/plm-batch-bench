@@ -1,0 +1,23 @@
+{
+ "source": {
+  "model": "sl-1.3b-80b-ptp-stride32-repa-sft-tulu3-general-math",
+  "data": "post-training validation split (2120 prompts, 128 tokens each)",
+  "k": 10,
+  "match": "relaxed",
+  "accept": "nucleus 0.94, at the 1% MAUVE resolution limit",
+  "measured_tokens_per_call": 4.7839
+ },
+ "note": "censored at k=10: the last bin is P(tokens/call >= 10)",
+ "tokens_per_call": {
+  "1": 11035,
+  "2": 8017,
+  "3": 7260,
+  "4": 5223,
+  "5": 3858,
+  "6": 3433,
+  "7": 2838,
+  "8": 2243,
+  "9": 1897,
+  "10": 10920
+ }
+}
