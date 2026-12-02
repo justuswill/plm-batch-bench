@@ -1,0 +1,48 @@
+#!/bin/bash
+# gpurun MINUTES COMMAND...
+# Runs COMMAND (through bash -lc) alone on one GPU of a running holder job with at least MINUTES left, bound to
+# that GPU's Grace CPU and memory. Waits for a free GPU. Exit status is COMMAND's; 75 if the wait timed out.
+# The lease is an atomic mkdir that ends with this script. While waiting, it submits a holder job
+# (holder.sbatch) when fewer than two are queued or running -- the debug partition allows two jobs per user.
+ROOT=$SCRATCH/plm-gpu
+need=${1:?minutes}; shift
+wait_limit=${GPURUN_WAIT_MINUTES:-60}
+minutes_left() {   # squeue %L: [days-]hours:minutes:seconds, minutes:seconds, or seconds
+    local left=$1 days=0
+    [[ $left == *-* ]] && { days=${left%%-*}; left=${left#*-}; }
+    IFS=: read -r -a parts <<< "$left"
+    case ${#parts[@]} in
+        3) echo $(( days * 1440 + 10#${parts[0]} * 60 + 10#${parts[1]} )) ;;
+        2) echo $(( days * 1440 + 10#${parts[0]} )) ;;
+        *) echo 0 ;;
+    esac
+}
+submit_holder_if_short() {
+    [ "$(squeue -h -u "$USER" -n plm-holder | wc -l)" -lt 2 ] && [ "$(squeue -h -u "$USER" -p debug | wc -l)" -lt 2 ] || return
+    mkdir "$ROOT/submit.lock" 2>/dev/null || return
+    sbatch -A ab014 -p debug "$(dirname "$(readlink -f "$0")")/holder.sbatch" >&2
+    sleep 5
+    rmdir "$ROOT/submit.lock"
+}
+mkdir -p "$ROOT/locks" "$ROOT/logs"
+started=$(date +%s)
+while true; do
+    submit_holder_if_short
+    for job in $(squeue -h -u "$USER" -n plm-holder -t R -o %i | sort -n); do
+        [ "$(minutes_left "$(squeue -h -j "$job" -o %L)")" -ge "$need" ] || continue
+        for gpu in 0 1 2 3; do
+            lock=$ROOT/locks/$job-$gpu
+            mkdir "$lock" 2>/dev/null || continue
+            trap 'rm -rf "$lock"' EXIT
+            trap 'exit 129' HUP INT TERM
+            echo "$$ $(hostname) $(date +%T)" > "$lock/owner"
+            node=$(squeue -h -j "$job" -o %N)
+            echo "gpurun: job $job node $node gpu $gpu" >&2
+            srun --jobid="$job" --overlap --ntasks=1 --nodes=1 --gres=gpu:4 --cpu-bind=none --mem=0 \
+                bash -lc "export CUDA_VISIBLE_DEVICES=$gpu; exec numactl --cpunodebind=$gpu --membind=$gpu bash -lc $(printf %q "$*")"
+            exit $?
+        done
+    done
+    (( $(date +%s) - started > wait_limit * 60 )) && { echo "gpurun: no free GPU within $wait_limit minutes" >&2; exit 75; }
+    sleep 20
+done

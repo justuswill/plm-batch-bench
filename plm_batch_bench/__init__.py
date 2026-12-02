@@ -9,10 +9,11 @@ def register() -> None:
     from transformers import AutoConfig
     from vllm import ModelRegistry
 
-    from . import patches
+    from . import parity_weights, patches
     from .config import PTPConfig
 
     AutoConfig.register("ptp", PTPConfig, exist_ok=True)
     if "PTPForCausalLM" not in ModelRegistry.get_supported_archs():
         ModelRegistry.register_model("PTPForCausalLM", "plm_batch_bench.model:PTPForCausalLM")
     patches.install()
+    parity_weights.install()

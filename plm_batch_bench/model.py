@@ -1,17 +1,34 @@
 """A PTP model under vLLM: Llama plus the checkpoint's auxiliary scheme. Weights are random (``load_format="dummy"``)."""
 
+from typing import Any
+
 import torch
 from vllm.model_executor.models.llama import LlamaForCausalLM
 
 from .auxiliary_ptp import build_auxiliary_scheme
+from .fused_swiglu import fuse_swiglu
+from .pdl import enable_inductor_pdl
+from .rope_kv import fuse_rope_and_kv_write
+from .round_inputs import RoundInputs
 from .state import PTPModelState
 
 
 class PTPForCausalLM(LlamaForCausalLM):
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        fuse_rope_and_kv_write(self.model, vllm_config.model_config.dtype)
+        fuse_swiglu(self.model)
+        enable_inductor_pdl(vllm_config.compilation_config)
         self.auxiliary_scheme = build_auxiliary_scheme(vllm_config.model_config.hf_config, dtype=vllm_config.model_config.dtype)
         self._hidden_states: torch.Tensor | None = None
+        # Set by the model state once rounds exist; until then the forward is plain Llama on the given inputs.
+        self.round_inputs: RoundInputs | None = None
+
+    def forward(self, input_ids: torch.Tensor | None, positions: torch.Tensor, intermediate_tensors: Any = None, inputs_embeds: torch.Tensor | None = None) -> Any:
+        """Lays out the step's rounds first, inside the forward, so that a FULL cudagraph replays the layout too."""
+        if self.round_inputs is not None:
+            inputs_embeds, positions = self.round_inputs.fill(input_ids, positions)
+        return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     @staticmethod
     def get_model_state_cls() -> type[PTPModelState]:

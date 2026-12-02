@@ -1,0 +1,4 @@
+#!/bin/bash
+# ssh to clariden over one shared connection, so many short commands do not each pay the jump host's handshake.
+exec ssh -o ControlMaster=auto -o ControlPath="$HOME/.ssh/cm-plm-%r@%h:%p" -o ControlPersist=30m -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=4 -o BatchMode=yes -o ConnectTimeout=60 swiss "$@"

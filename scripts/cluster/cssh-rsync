@@ -1,0 +1,4 @@
+#!/bin/bash
+# rsync's remote shell: the shared connection of cssh; rsync passes the host first, which cssh supplies itself.
+shift
+exec "$(dirname "$0")/cssh" "$@"

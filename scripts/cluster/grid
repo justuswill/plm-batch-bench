@@ -1,0 +1,25 @@
+#!/bin/bash
+# grid TAG CODE_DIR [BENCH_ARGS...]
+# The context x users grid for one synced checkout: one leased GPU per context, all at once, then the tables.
+# Results land in $SCRATCH/plm-runs/grid-TAG/ (bench JSON per context; scripts/table.py and latex_table.py read it).
+# MODES (default "ptp") may add "ar"; LENGTHS and USERS override the grid.
+here=$(cd "$(dirname "$0")" && pwd)
+tag=${1:?tag} code=${2:?code dir}; shift 2
+out=/iopsstor/scratch/cscs/jcwill/plm-runs/grid-$tag
+users=${USERS:-1 4 16 64 256 1024}
+ptp_k=10 previous=
+for argument in "$@"; do
+    case $argument in --k=*) ptp_k=${argument#--k=} ;; esac
+    [ "$previous" = --k ] && ptp_k=$argument
+    previous=$argument
+done
+"$here/cssh" "mkdir -p $out"
+for mode in ${MODES:-ptp}; do
+    for length in ${LENGTHS:-1024 4096 16384 65536}; do
+        if [ "$mode" = ar ]; then label=ar-s$length; flags=--ar; else label=ptp-k$ptp_k-s$length; flags=; fi
+        TAIL=3 "$here/launch" "grid-$tag-$label" ${GRID_MINUTES:-25} "$code" python bench.py $flags --prompt-length "$length" --users $users \
+            --out "$out/$label.json" "$@" &
+    done
+done
+wait
+"$here/cssh" "/iopsstor/scratch/cscs/jcwill/plm-batch-bench/.venv/bin/python $code/scripts/table.py $out"

@@ -1,0 +1,8 @@
+#!/bin/bash
+# sync [LOCAL_DIR [REMOTE_DIR]]: mirror a checkout of the bench to clariden scratch (code only).
+local_dir=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
+remote_dir=${2:-/iopsstor/scratch/cscs/jcwill/plm-batch-bench}
+here=$(cd "$(dirname "$0")" && pwd)
+"$here/cssh" "mkdir -p $remote_dir"
+rsync -a --timeout=300 -e "$here/cssh-rsync" --exclude .venv --exclude .git --exclude results --exclude baseline --exclude __pycache__ \
+    "$local_dir/" "clariden:$remote_dir/"

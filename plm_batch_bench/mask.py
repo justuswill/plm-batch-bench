@@ -8,6 +8,7 @@ row ``d`` plus its own block, causally. A request that is not in a round this st
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from .device_copy import on_device
@@ -33,29 +34,26 @@ class _BatchedRoundView:
 
 
 class BatchedRoundMask:
-    def __init__(self, max_num_reqs: int, width: int, device: torch.device) -> None:
+    def __init__(self, max_num_reqs: int, width: int, device: torch.device, offset: torch.Tensor | None = None) -> None:
+        """``offset``: a persistent ``[max_num_reqs]`` int64 buffer holding each row's first query position, shared with
+        whoever writes it; a fresh one by default."""
         self.width = width
         self.depth = torch.zeros(max_num_reqs, width, dtype=torch.int64, device=device)
         self.own_start = torch.full((max_num_reqs, width), UNREACHABLE, dtype=torch.int64, device=device)
-        self.offset = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
+        self.offset = torch.zeros(max_num_reqs, dtype=torch.int64, device=device) if offset is None else offset
         self.is_round = torch.zeros(max_num_reqs, dtype=torch.bool, device=device)
-        self.row_layouts: list[tuple | None] = [None] * max_num_reqs
+        # The layout id each row's depth and own_start tables hold, 0 for none.
+        self.row_layout_ids = np.zeros(max_num_reqs, dtype=np.int64)
         self.view = _BatchedRoundView(self)
 
-    def set_rows(self, offsets: list[int], round_layouts: dict) -> _BatchedRoundView:
-        """``round_layouts`` maps a batch row in a round to its ``round.Layout``; every other row is causal."""
-        stale: dict[tuple, list[int]] = {}
-        for row, layout in round_layouts.items():
-            if self.row_layouts[row] != layout.key:
-                stale.setdefault(layout.key, []).append(row)
-        for rows in stale.values():
-            layout = round_layouts[rows[0]]
+    def set_rows(self, layout_ids: np.ndarray, layouts: dict) -> None:
+        """Row ``r`` holds a round laid out as ``layouts[layout_ids[r]]`` (a ``round.Layout``), or attends causally where
+        ``layout_ids[r]`` is 0. Each row's first query position and ``is_round`` are written by their owner."""
+        num_rows = len(layout_ids)
+        stale = (layout_ids != 0) & (layout_ids != self.row_layout_ids[:num_rows])
+        for layout_id in np.unique(layout_ids[stale]).tolist():
+            rows = np.flatnonzero(stale & (layout_ids == layout_id))
             index = on_device(rows, self.depth.device)
-            self.depth[index] = layout.depth
-            self.own_start[index] = layout.own_start
-            for row in rows:
-                self.row_layouts[row] = layout.key
-        num_rows = len(offsets)
-        self.offset[:num_rows].copy_(on_device(offsets, self.offset.device))
-        self.is_round[:num_rows].copy_(on_device([row in round_layouts for row in range(num_rows)], self.offset.device, torch.bool))
-        return self.view
+            self.depth[index] = layouts[layout_id].depth
+            self.own_start[index] = layouts[layout_id].own_start
+            self.row_layout_ids[rows] = layout_id

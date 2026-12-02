@@ -1,0 +1,9 @@
+#!/bin/bash
+# benv CODE_DIR COMMAND...: run COMMAND in CODE_DIR (a synced checkout) with the shared venv and caches.
+# CODE_DIR's plm_batch_bench shadows the venv's editable install, so any checkout runs its own plugin.
+# A checkout gets its own vLLM compile cache: a monkeypatch does not change vLLM's cache key.
+code=$(readlink -f "${1:?code dir}"); shift
+export UV_CACHE_DIR=$SCRATCH/.cache/uv TRITON_CACHE_DIR=$SCRATCH/.cache/triton HF_HOME=$SCRATCH/.cache/huggingface
+export VLLM_CACHE_ROOT=$SCRATCH/.cache/vllm-$(basename "$code") PYTHONPATH=$code
+export PATH=$SCRATCH/plm-batch-bench/.venv/bin:$PATH PYTHONUNBUFFERED=1
+cd "$code" && exec "$@"

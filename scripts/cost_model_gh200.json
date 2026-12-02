@@ -1,0 +1,165 @@
+{
+ "form": "One engine step runs the GEMMs over every row it holds, then attention over every row's context:",
+ "plm": {
+  "overhead_ms": 0.956704753234101,
+  "weights_ms": 0.6781721399113199,
+  "gemm_ms_per_row": 0.004850263165924159,
+  "kv_ms_per_token": 1.2886728834600843e-05,
+  "attention_ms_per_row_key": 4.5405209164185174e-07,
+  "gemm_sharpness": 2.1077906800622244,
+  "attention_sharpness": 2.5482309811524253
+ },
+ "ar": {
+  "overhead_ms": 1.0852065272363725,
+  "weights_ms": 0.4222370014128125,
+  "gemm_ms_per_row": 0.005512270468669272,
+  "kv_ms_per_token": 1.4497449438512223e-05,
+  "gemm_sharpness": 2.630811408122929
+ },
+ "constants": {
+  "token_budget": 16384,
+  "max_num_seqs": 1024,
+  "generate": 128,
+  "kv_pool_tokens": 1797120,
+  "query_positions_per_tile": 32,
+  "long_context": 2048
+ },
+ "sweep": [
+  "sweeps/gh200"
+ ],
+ "fit": {
+  "plm": {
+   "median_relative_error": 0.024280897234132792,
+   "max_relative_error": 0.13167682997993158,
+   "cells": 320,
+   "leave_one_k_out": {
+    "pooled": {
+     "median_relative_error": 0.0264056120096558,
+     "max_relative_error": 0.14433981265501328,
+     "cells": 320
+    },
+    "by_held_out": {
+     "2": {
+      "median_relative_error": 0.03664521755703415,
+      "max_relative_error": 0.10281765387301145,
+      "cells": 32
+     },
+     "3": {
+      "median_relative_error": 0.02444404548071505,
+      "max_relative_error": 0.09484924807688855,
+      "cells": 32
+     },
+     "4": {
+      "median_relative_error": 0.026718923312618437,
+      "max_relative_error": 0.07649434943425448,
+      "cells": 32
+     },
+     "5": {
+      "median_relative_error": 0.015047964730392716,
+      "max_relative_error": 0.07761174854014441,
+      "cells": 32
+     },
+     "6": {
+      "median_relative_error": 0.0301597897983234,
+      "max_relative_error": 0.07789516131921181,
+      "cells": 32
+     },
+     "7": {
+      "median_relative_error": 0.024998286670041725,
+      "max_relative_error": 0.05919596132218352,
+      "cells": 32
+     },
+     "8": {
+      "median_relative_error": 0.025156599938985114,
+      "max_relative_error": 0.0735183468252093,
+      "cells": 32
+     },
+     "10": {
+      "median_relative_error": 0.03938136069237652,
+      "max_relative_error": 0.14433981265501328,
+      "cells": 32
+     },
+     "12": {
+      "median_relative_error": 0.02122592234009435,
+      "max_relative_error": 0.0863617706229367,
+      "cells": 32
+     },
+     "14": {
+      "median_relative_error": 0.02697962659198372,
+      "max_relative_error": 0.05603365669633109,
+      "cells": 32
+     }
+    }
+   },
+   "leave_one_context_out": {
+    "pooled": {
+     "median_relative_error": 0.02613322167371762,
+     "max_relative_error": 0.1341046402864019,
+     "cells": 320
+    },
+    "by_held_out": {
+     "1024": {
+      "median_relative_error": 0.029117390683368716,
+      "max_relative_error": 0.1238401628797986,
+      "cells": 110
+     },
+     "4096": {
+      "median_relative_error": 0.03111720154993014,
+      "max_relative_error": 0.1341046402864019,
+      "cells": 90
+     },
+     "16384": {
+      "median_relative_error": 0.016151975336646918,
+      "max_relative_error": 0.08917929951270365,
+      "cells": 70
+     },
+     "65536": {
+      "median_relative_error": 0.025152599991976332,
+      "max_relative_error": 0.11497890304317404,
+      "cells": 50
+     }
+    }
+   }
+  },
+  "ar": {
+   "median_relative_error": 0.010383871885734641,
+   "max_relative_error": 0.06810984424410271,
+   "cells": 32,
+   "leave_one_context_out": {
+    "pooled": {
+     "median_relative_error": 0.015738763492533114,
+     "max_relative_error": 0.07057919603574425,
+     "cells": 32
+    },
+    "by_held_out": {
+     "1024": {
+      "median_relative_error": 0.0077000194658571885,
+      "max_relative_error": 0.06182661351672403,
+      "cells": 11
+     },
+     "4096": {
+      "median_relative_error": 0.01054604772393053,
+      "max_relative_error": 0.02188629872100145,
+      "cells": 9
+     },
+     "16384": {
+      "median_relative_error": 0.01745810279913096,
+      "max_relative_error": 0.07057919603574425,
+      "cells": 7
+     },
+     "65536": {
+      "median_relative_error": 0.018006953192398534,
+      "max_relative_error": 0.0330892318583762,
+      "cells": 5
+     }
+    }
+   }
+  },
+  "plm_tokens_per_second": {
+   "median_relative_error": 0.024334162859024455,
+   "max_relative_error": 0.11635550582251186,
+   "cells": 320,
+   "predicted_rounds_match_measured": true
+  }
+ }
+}

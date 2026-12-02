@@ -1,0 +1,14 @@
+#!/bin/bash
+# launch NAME MINUTES CODE_DIR COMMAND...
+# Runs COMMAND in CODE_DIR (a synced checkout on clariden) alone on a leased GPU with MINUTES of job time left,
+# logs to $SCRATCH/plm-runs/NAME.log, and prints the log's tail (TAIL lines, default 80) when it ends.
+# Blocks until then: run it in the background for anything long. Exit status is COMMAND's.
+here=$(cd "$(dirname "$0")" && pwd)
+name=${1:?name} minutes=${2:?minutes} code=${3:?code dir}; shift 3
+command=$(printf '%q ' "$@")
+remote=/iopsstor/scratch/cscs/jcwill/plm-batch-bench/scripts/cluster
+log=/iopsstor/scratch/cscs/jcwill/plm-runs/$name.log
+"$here/cssh" "mkdir -p \$(dirname $log); $remote/gpurun $minutes $(printf %q "$remote/benv $code $command") > $log 2>&1; status=\$?; echo \"launch: exit \$status\" >> $log; exit \$status"
+status=$?
+"$here/cssh" "tail -n ${TAIL:-80} $log"
+exit $status

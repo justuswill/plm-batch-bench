@@ -1,4 +1,4 @@
-"""One request's PTP round state, fixed k x k layout only.
+"""PTP round state, fixed k x k layout only: every request slot's in one ``RoundStates``, one slot's as a ``RoundState`` view.
 
 A round is ``n_hyp`` verify rows followed by one hypothesis block per possible verify outcome. The first
 round after a prompt has a single verify row and one block of ``width - 1`` rows; every round after it has
@@ -12,8 +12,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
+from .device_copy import on_device
 from .mask import UNREACHABLE
 
 AUX_STREAM_LENGTH = 8192
@@ -63,22 +65,80 @@ def build_layout(n_hyp: int, block_sizes: list[int], device: torch.device) -> La
     return _LAYOUTS[key]
 
 
-class RoundState:
-    def __init__(self, k: int, device: torch.device) -> None:
+class RoundStates:
+    """Every request slot's round state, indexed by vLLM's request index: device tensors for what the round reads,
+    host arrays for what the plan reads. One gather or scatter serves a whole step instead of one op per request."""
+
+    def __init__(self, k: int, max_num_reqs: int, device: torch.device) -> None:
         self.k = k
         self.width = k * k + k
         self.device = device
-        self.pending_buf = torch.zeros(k - 1, dtype=torch.long, device=device)
+        self.pending = torch.zeros(max_num_reqs, k - 1, dtype=torch.long, device=device)
         # Position in the auxiliary stream of the next token to emit: a hypothesis row reads its own.
-        self.base_t = torch.zeros((), dtype=torch.int64, device=device)
-        self.reset()
+        self.base_t = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
+        self.draw_seed = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
+        self.n_pending = np.zeros(max_num_reqs, dtype=np.int64)
+        # The n_hyp the next round's blocks were allocated for, 0 while none are.
+        self.allocated_n_hyp = np.zeros(max_num_reqs, dtype=np.int64)
+        # Set by a real add_request, cleared by the prompt's first decoded token.
+        self.awaiting_prefill = np.zeros(max_num_reqs, dtype=bool)
+        self.in_use = np.zeros(max_num_reqs, dtype=bool)
+        self.views = [RoundState(self, slot) for slot in range(max_num_reqs)]
+
+    def activate(self, slot: int, seed: int, num_output_tokens: int = 0) -> "RoundState":
+        """``num_output_tokens`` is nonzero for a request resumed after preemption: it continues at that auxiliary position."""
+        state = self.views[slot]
+        state.reset()
+        state.base_t.fill_(num_output_tokens)
+        state.draw_seed.fill_(seed)
+        self.awaiting_prefill[slot] = True
+        self.in_use[slot] = True
+        return state
+
+    def release(self, slot: int) -> None:
+        self.in_use[slot] = False
+
+    def allocate(self, slots: np.ndarray) -> None:
+        self.allocated_n_hyp[slots] = self.n_pending[slots] + 1
+
+
+class RoundState:
+    """One request slot's view of ``RoundStates``, for code that handles a request at a time."""
+
+    def __init__(self, store: RoundStates, slot: int) -> None:
+        self.store = store
+        self.slot = slot
+        self.k = store.k
+        self.width = store.width
+        self.device = store.device
+        self.pending_buf = store.pending[slot]
+        self.base_t = store.base_t[slot]
+        self.draw_seed = store.draw_seed[slot]
 
     def reset(self) -> None:
-        self.n_pending = 0
-        self.block_sizes: list[int] = []
+        self.drop_chain()
         self.base_t.zero_()
-        # Set by a real add_request, cleared by the prompt's first decoded token.
         self.awaiting_prefill = False
+
+    @property
+    def n_pending(self) -> int:
+        return int(self.store.n_pending[self.slot])
+
+    @n_pending.setter
+    def n_pending(self, value: int) -> None:
+        self.store.n_pending[self.slot] = value
+
+    @property
+    def awaiting_prefill(self) -> bool:
+        return bool(self.store.awaiting_prefill[self.slot])
+
+    @awaiting_prefill.setter
+    def awaiting_prefill(self, value: bool) -> None:
+        self.store.awaiting_prefill[self.slot] = value
+
+    @property
+    def block_sizes(self) -> list[int]:
+        return block_sizes_for(int(self.store.allocated_n_hyp[self.slot]), self.k)
 
     @property
     def pending(self) -> torch.Tensor:
@@ -89,25 +149,33 @@ class RoundState:
         return self.n_pending + 1
 
     def allocate(self) -> None:
-        self.block_sizes = [self.width - 1] if self.n_hyp == 1 else [self.k] * self.k
+        self.store.allocated_n_hyp[self.slot] = self.n_hyp
 
     def layout(self) -> Layout:
         return build_layout(self.n_hyp, self.block_sizes, self.device)
 
     def drop_chain(self) -> None:
         self.n_pending = 0
-        self.block_sizes = []
+        self.store.allocated_n_hyp[self.slot] = 0
+
+
+def block_sizes_for(n_hyp: int, k: int) -> list[int]:
+    """The blocks a round with ``n_hyp`` verify rows allocates: one of ``width - 1`` rows after a prompt, else ``k`` of ``k``."""
+    if n_hyp == 0:
+        return []
+    return [k * k + k - 1] if n_hyp == 1 else [k] * k
 
 
 def record_rounds(states: list[RoundState], hyp_tokens: torch.Tensor, num_correct: torch.Tensor) -> None:
     """Carry each request's winning block -- the one that assumed ``num_correct`` accepted -- into its next chain."""
     state = states[0]
-    k = state.k
+    store, k = state.store, state.k
     if state.n_pending == 0:
         blocks = hyp_tokens[:, : state.width - 1]
     else:
         blocks = hyp_tokens[:, : k * k].reshape(len(states), k, k)[torch.arange(len(states), device=hyp_tokens.device), num_correct]
-    torch._foreach_copy_([other.pending_buf for other in states], list(blocks[:, 1:k].unbind(0)))
-    torch._foreach_add_([other.base_t for other in states], list((num_correct + 1).unbind(0)))
-    for other in states:
-        other.n_pending = k - 1
+    host_slots = np.fromiter((other.slot for other in states), dtype=np.int64, count=len(states))
+    slots = on_device(host_slots, hyp_tokens.device)
+    store.pending[slots] = blocks[:, 1:k]
+    store.base_t.index_add_(0, slots, num_correct + 1)
+    store.n_pending[host_slots] = k - 1

@@ -1,0 +1,10 @@
+#!/bin/bash
+# abab RUN_NAME MINUTES DIR_A DIR_B ROUNDS BENCH_ARGS...
+# Interleaved A/B on one leased GPU: A B A B ... (ROUNDS pairs), each a separate bench process, so a slow first
+# process or a drifting clock lands on both sides. Prints each run's rows; the log keeps everything.
+here=$(cd "$(dirname "$0")" && pwd)
+name=${1:?name} minutes=${2:?minutes} dir_a=${3:?dir a} dir_b=${4:?dir b} rounds=${5:?rounds}; shift 5
+benv=/iopsstor/scratch/cscs/jcwill/plm-batch-bench/scripts/cluster/benv
+args=$(printf '%q ' "$@")
+script="for i in \$(seq $rounds); do for d in $dir_a $dir_b; do echo \"== \$d round \$i\"; $benv \$d python bench.py $args 2>&1 | grep -E '^ *[0-9]+ +[0-9]+ +[0-9.]+|Traceback|Error'; done; done"
+TAIL=${TAIL:-200} "$here/launch" "$name" "$minutes" "$dir_a" bash -c "$script"

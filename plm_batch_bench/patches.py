@@ -10,7 +10,26 @@ _METHOD = "custom_class"
 def install() -> None:
     """Idempotent; vLLM may load plugins once per spawned process."""
     _allow_custom_class_on_v2()
+    _allow_async_scheduling()
     _route_init_speculator()
+
+
+def _allow_async_scheduling() -> None:
+    """Let ``async_scheduling`` run with a ``custom_class`` speculator.
+
+    vLLM allows it for speculators whose drafts stay on the device, so that the scheduler only counts
+    placeholders; PTP's drafts do (``PTPSpeculator.propose`` hands the runner a device tensor), and everything
+    the round reads from the previous step -- offsets, chains, the auxiliary position -- is read on the device.
+    The check reads the allowed methods by name from ``vllm.config.vllm``, so listing ``custom_class`` there is
+    the whole change. Not upstream-shaped: upstream would ask the speculator class whether it drafts on device.
+    """
+    import typing
+
+    import vllm.config.vllm as config_module
+
+    allowed = typing.get_args(config_module.NgramGPUTypes)
+    if _METHOD not in allowed:
+        config_module.NgramGPUTypes = typing.Literal[(*allowed, _METHOD)]
 
 
 def _allow_custom_class_on_v2() -> None:
@@ -79,6 +98,16 @@ def pass_request_index_to_mask_mod() -> None:
 
     get_paged_mask_mod._ptp_patched = True  # type: ignore[attr-defined]
     FlexAttentionMetadata.get_paged_mask_mod = get_paged_mask_mod
+
+
+def stage_runner_copies_in_pinned_ring() -> None:
+    """Route the V2 runner's per-step host-to-device copies through ``pinned_staging``: each of its three copies pinned a fresh
+    host block, ~60 us apiece on GH200. Only the runner's own name is rebound, so other vLLM code keeps vLLM's copy."""
+    import vllm.v1.worker.gpu.model_runner as model_runner
+
+    from .pinned_staging import async_copy_to_gpu
+
+    model_runner.async_copy_to_gpu = async_copy_to_gpu
 
 
 FULL_PREFIX_FLAG = "ptp_full_prefix"

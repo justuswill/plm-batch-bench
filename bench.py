@@ -23,9 +23,10 @@ DEFAULT_HISTOGRAM = REPO / "histograms" / "plm-1.3b-sft-relaxed-k10.json"
 ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
 DRAFTS = "vllm:spec_decode_num_drafts"
 PREEMPTIONS = "vllm:num_preemptions"
+LONG_CONTEXT, LONG_CONTEXT_BLOCK_SIZE, SHORT_CONTEXT_BLOCK_SIZE = 2048, 128, 64
 RELAXED_NUCLEUS = 0.94     # the post-trained setting's relaxed rule, the one the default histogram was measured under
 
-Step = tuple[float, dict[str, int], int]     # wall seconds, tokens scheduled per request id, requests arriving
+Step = tuple[float, dict[str, int], int, int]     # wall seconds, tokens scheduled per request id, requests arriving, rounds of requests already finished
 
 
 def parse_args() -> argparse.Namespace:
@@ -38,14 +39,35 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--users", type=int, nargs="+", default=[1, 8, 32, 128, 256])
     parser.add_argument("--prompt-length", type=int, default=1000)
     parser.add_argument("--generate", type=int, default=128, help="tokens generated per user")
-    parser.add_argument("--token-budget", type=int, default=16384, help="max_num_batched_tokens; a step holds at most budget / width rounds")
+    parser.add_argument("--token-budget", type=int, default=16384, help="max_num_batched_tokens, rounded up to whole rounds; a step holds at most budget / width rounds")
     parser.add_argument("--max-num-seqs", type=int, default=1024)
-    parser.add_argument("--block-size", type=int, default=64, help="KV block size")
+    parser.add_argument("--block-size", type=int, help=f"KV block size; default {LONG_CONTEXT_BLOCK_SIZE} from a max_model_len of {LONG_CONTEXT}, else {SHORT_CONTEXT_BLOCK_SIZE}")
     parser.add_argument("--dtype", default="float16")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--eager", action="store_true", help="no CUDA graphs, no torch.compile")
+    parser.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction, default=True,
+                        help="schedule and launch the next step while the device runs this one (vLLM's async scheduling)")
+    parser.add_argument("--round-graphs", action=argparse.BooleanOptionalAction, default=True,
+                        help="PTP: capture CUDA graphs for whole numbers of rounds up to the token budget, not only up to 512 tokens")
     parser.add_argument("--out", type=Path, help="write the results here as JSON")
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.block_size = args.block_size or default_block_size(engine_max_model_len(args, round_width(args)))
+    return args
+
+
+def round_width(args: argparse.Namespace) -> int:
+    return 1 if args.ar else args.k * args.k + args.k
+
+
+def engine_max_model_len(args: argparse.Namespace, width: int) -> int:
+    # Room for one more round past the last token, so max_model_len never cuts a round short.
+    return args.prompt_length + args.generate + 2 * width
+
+
+def default_block_size(max_model_len: int) -> int:
+    """FlashAttention 4 reads the PTP prefix through TMA only when a KV page is one 128-key tile: 6-10% tok/s at 16k-64k, 2-16% at 2k-4k.
+    At 1k it gains nothing, and FlashAttention 3 (the prefix kernel of FULL graphs beyond 64 requests there) is ~7% slower on 128-key pages."""
+    return LONG_CONTEXT_BLOCK_SIZE if max_model_len >= LONG_CONTEXT else SHORT_CONTEXT_BLOCK_SIZE
 
 
 def build_engine(args: argparse.Namespace, width: int):
@@ -56,47 +78,82 @@ def build_engine(args: argparse.Namespace, width: int):
     os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
     from vllm import LLM
 
-    # Room for one more round past the last token, so max_model_len never cuts a round short.
-    max_model_len = args.prompt_length + args.generate + 2 * width
+    max_model_len = engine_max_model_len(args, width)
+    token_budget = schedulable_budget(args.token_budget, width, args.max_num_seqs, max_model_len)
     common = dict(model=str(args.model), load_format="dummy", skip_tokenizer_init=True, dtype=args.dtype, max_model_len=max_model_len,
-                  max_num_seqs=args.max_num_seqs, max_num_batched_tokens=args.token_budget, gpu_memory_utilization=args.gpu_memory_utilization,
-                  block_size=args.block_size, enable_prefix_caching=True, async_scheduling=False, disable_log_stats=False, enforce_eager=args.eager,
+                  max_num_seqs=args.max_num_seqs, max_num_batched_tokens=token_budget, gpu_memory_utilization=args.gpu_memory_utilization,
+                  block_size=args.block_size, enable_prefix_caching=True, async_scheduling=args.async_scheduling, disable_log_stats=False, enforce_eager=args.eager,
                   hf_overrides={"max_position_embeddings": max_model_len})
     if args.ar:
         common["hf_overrides"]["architectures"] = ["LlamaForCausalLM"]
         return LLM(**common)
+    if args.round_graphs:
+        common["compilation_config"] = {"cudagraph_capture_sizes": round_capture_sizes(width, token_budget)}
     return LLM(**common, attention_config={"backend": "FLEX_ATTENTION"},
                speculative_config={"method": "custom_class", "model": "plm_batch_bench.speculator.PTPSpeculator", "num_speculative_tokens": width - 1})
+
+
+def schedulable_budget(token_budget: int, width: int, max_num_seqs: int, max_model_len: int) -> int:
+    """The budget in whole rounds, capped at whole rounds of what the engine can ever schedule. vLLM's warm-up and capture spread their size over
+    max_num_seqs dummy requests, and past max_model_len a request outgrows its block table: FlashAttention then reads pages out of bounds
+    (k=4, 5 users: 16400 tokens as 5 requests of 3280 against a max_model_len of 436)."""
+    return min(whole_rounds(token_budget, width), max_num_seqs * max_model_len // width * width)
+
+
+def whole_rounds(token_budget: int, width: int) -> int:
+    """The budget rounded up to whole rounds. A remainder would cut one round short in every full step: that round emits one
+    token for its rows, and its user restarts from a one-row chain."""
+    return -(-token_budget // width) * width
+
+
+def round_capture_sizes(width: int, token_budget: int) -> list[int]:
+    """vLLM's default sizes up to 512 tokens, every whole number of rounds a step holds (densely at few rounds,
+    sparser at many, where padding to the next size wastes less), and the budget itself.
+
+    A step of ``n`` whole rounds is uniform, so it replays a FULL graph of the next captured round count; a step
+    the budget cuts short replays the PIECEWISE graph of the budget.
+    """
+    defaults = [1, 2, 4, *range(8, 256, 8), *range(256, 513, 16)]
+    max_rounds = token_budget // width
+    rounds = [*range(1, 17), *range(20, 65, 4), *range(72, max_rounds + 1, 8), max_rounds]
+    round_sizes = [count * width for count in rounds if count * width <= token_budget]
+    return sorted({*defaults, *round_sizes, token_budget})
 
 
 class StepTimer:
     """Wall time of every engine step -- schedule, forward, round end, drafts back to the scheduler -- with what it scheduled.
 
-    The engine runs in this process with synchronous scheduling, so a step returns only once its sampled tokens
-    are on the host: its wall time is the whole call, GPU work included.
+    The engine runs in this process. A call is credited to the step whose sampled tokens it hands back. With
+    synchronous scheduling that is the step it scheduled, and its wall time is the whole call, GPU work included.
+    With async scheduling a call schedules and launches the next step and then waits for the previous one, so its
+    wall time is the period that previous step took to come back. Async scheduling also runs one more round for a
+    request whose in-flight round may not finish it; that round's tokens are dropped, so the step is marked.
     """
 
     def __init__(self, llm) -> None:
         client = llm.llm_engine.engine_core
         scheduler = client.engine_core.scheduler
         self.steps: list[Step] = []
-        self._scheduled = None
-        schedule, get_output = scheduler.schedule, client.get_output
+        self._completed = None
+        self._discarded_rounds = 0
+        update_from_output, get_output = scheduler.update_from_output, client.get_output
 
-        def recording_schedule(*args, **kwargs):
-            self._scheduled = schedule(*args, **kwargs)
-            return self._scheduled
+        def recording_update_from_output(scheduler_output, *args, **kwargs):
+            self._completed = scheduler_output
+            self._discarded_rounds = sum(scheduler.requests.get(request) is None or scheduler.requests[request].is_finished()
+                                         for request in scheduler_output.num_scheduled_tokens)
+            return update_from_output(scheduler_output, *args, **kwargs)
 
         def timed_get_output():
-            self._scheduled = None
+            self._completed = None
             started = time.perf_counter()
             outputs = get_output()
             seconds = time.perf_counter() - started
-            if self._scheduled is not None and self._scheduled.total_num_scheduled_tokens:
-                self.steps.append((seconds, dict(self._scheduled.num_scheduled_tokens), len(self._scheduled.scheduled_new_reqs)))
+            if self._completed is not None and self._completed.total_num_scheduled_tokens:
+                self.steps.append((seconds, dict(self._completed.num_scheduled_tokens), len(self._completed.scheduled_new_reqs), self._discarded_rounds))
             return outputs
 
-        scheduler.schedule = recording_schedule
+        scheduler.update_from_output = recording_update_from_output
         client.get_output = timed_get_output
 
 
@@ -130,9 +187,9 @@ def measure(llm, timer: StepTimer, users: int, args: argparse.Namespace, vocab_s
 
 def steady_indices(steps: list[Step]) -> list[int]:
     """Steps with no request arriving or in its first round, holding the most requests such a step ever held: no prefill,
-    no one-hypothesis rounds, no tail of finished users."""
+    no one-hypothesis rounds, no tail of finished users, no discarded round of a user who already finished."""
     with_first_round = {index for index, _ in first_rounds(steps)}
-    arrival_free = [index for index, step in enumerate(steps) if step[2] == 0 and index not in with_first_round]
+    arrival_free = [index for index, step in enumerate(steps) if step[2] == 0 and step[3] == 0 and index not in with_first_round]
     most = max((len(steps[index][1]) for index in arrival_free), default=0)
     return [index for index in arrival_free if len(steps[index][1]) == most]
 
@@ -143,7 +200,7 @@ def first_rounds(steps: list[Step]) -> set[tuple[int, str]]:
     That round has a single verify row, so it emits one token whatever the distribution says.
     """
     arrived, seen, firsts = set(), set(), set()
-    for index, (_, scheduled, _) in enumerate(steps):
+    for index, (_, scheduled, _, _) in enumerate(steps):
         for request in scheduled:
             if request in arrived and request not in seen:
                 seen.add(request)
@@ -193,7 +250,7 @@ def main() -> None:
     os.environ[ENV] = args.tokens_per_call
     if args.match == "relaxed":
         os.environ[NUCLEUS_ENV] = str(RELAXED_NUCLEUS)
-    width = 1 if args.ar else args.k * args.k + args.k
+    width = round_width(args)
     llm = build_engine(args, width)
     timer = StepTimer(llm)
     vocab_size = int(llm.llm_engine.vllm_config.model_config.hf_config.vocab_size)
