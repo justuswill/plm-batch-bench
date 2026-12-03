@@ -76,8 +76,8 @@ of the device; at 0.94 it ran out of memory on its fp16 logits.
 
 ### Measured: 16k and 64k, every user count the KV cache holds
 
-`scripts/cluster/grid` at `--generate 128` on the round-5 code, one GPU per mode and context (all on one node, results in
-`plm-runs/grid-r5-merge/`). The KV cache holds 111 PLM users at 16k (110 at `k = 10` and for AR) and 28 at 64k. Each cell
+`scripts/cluster/grid` at `--generate 128` on the round-5 code, one GPU per mode and context (all on one node, raw rows in
+`sweeps/gh200-long/`). The KV cache holds 111 PLM users at 16k (110 at `k = 10` and for AR) and 28 at 64k. Each cell
 is ms/call with the overhead over AR's ms/call at the same user count. Modes run on different GPUs, which differ by a few
 percent: the same-lease A/B puts `k = 5` at 64 users and 16k at +68% over AR (28.36 against 16.85 ms), the grid at +73%.
 
