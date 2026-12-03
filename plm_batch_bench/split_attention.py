@@ -18,6 +18,7 @@ cache keeps the FlexAttention backend's layout (K and V interleaved per head), w
 from __future__ import annotations
 
 import functools
+import math
 import os
 from dataclasses import dataclass, field
 from enum import Enum
@@ -26,6 +27,8 @@ from typing import Any, Callable
 import torch
 from vllm.vllm_flash_attn import flash_attn_interface  # noqa: F401  (registers torch.ops._vllm_fa3_C, called directly below)
 
+from . import fa4_prefix
+from .pdl import use_pdl
 from .paged_round_attention import SplitScratch, paged_round_attention, paged_round_attention_split
 from .round_attention import round_attention
 
@@ -36,11 +39,26 @@ PREFIX_KERNEL_ENV = "PTP_PREFIX_KERNEL"  # auto (default), fa3, fa4 or fused (pa
 # request's 440 packed GQA rows in 4 tiles (86% full) and a k=4 request's 80 rows in one (192-row tiles: 76% and 42%): as fast or
 # faster wherever FlashAttention 4 runs (64 users at 4k: 0.67 against 0.80 ms a layer; k=4, 64 users at 16k: 0.87 against 1.10).
 FA4_TILE = (128, 128)
+# Where 128-row tiles leave much of the last tile empty, a request's packed rows take other tiles (prefix GPU time a layer):
+# - at most 64 rows (k <= 3) fill a 64-row tile, one MMA warpgroup, instead of half a 128-row one, and the prefix then reads the KV
+#   near AR's decode rate (k=3, 64 users at 16k: 713 -> 617 us; 16 users at 64k: 844 -> 623; AR 606 and 620);
+# - beyond that, 192-row tiles (three MMA warpgroups) where they pad less (k=6: 168 rows in one, 16 users at 16k: 363 -> 255 us) or as
+#   little (k=8 and k=9: 288 and 360 rows in two, 5-8% less time); k=4, 5, 7 and 10 stay on 128-row tiles (k=10: 707 against 778 us).
+FA4_SMALL_TILE = (64, 128)
+FA4_LARGE_TILE = (192, 128)
 # FlashAttention 4 splits the keys only to fill a single wave of CTAs, so between one and two waves the last one runs a quarter to
 # two thirds empty (k=4 with 24 users, 192 CTAs on 132 SMs). Below two waves this picks the fewest splits that fill the last wave to
 # 90%, each split keeping at least 8 key tiles: 24 k=4 users at 64k 1.49 -> 1.27 ms a layer, 5 k=10 users 1.18 -> 0.92.
 FA4_WAVE_FILL = 0.9
 FA4_MIN_TILES_PER_SPLIT = 8
+# From a full wave on, at long context, the split count minimises a cost model fitted to sustained, power-capped sweeps of the kernel alone
+# (k=3, 5 and 7 at 16-28 users and 64k, k=5 at 24-111 users and 16k): a CTA costs its key tiles plus FA4_SPLIT_OVERHEAD_TILES, and an SM
+# left idle in the last wave costs FA4_IDLE_SM_WEIGHT of a busy one, because the busy SMs clock up at the power cap. Sustained, a layer:
+# k=7 at 64k, 20 users (320 CTAs) 2208 -> 1955 us at 2 splits, 28 users 3010 -> 2742; k=5 at 64k, 20 users 1144 -> 1106 at 4 splits
+# instead of 3. Not for a nano-batch's half: at 16k, 111 users (halves of 55 and 56, 839 -> 809 us alone at 2 splits) the step took 3% longer.
+FA4_SPLIT_OVERHEAD_TILES = 3
+FA4_IDLE_SM_WEIGHT = 0.5
+FA4_MODEL_MIN_KEY_TILES = 128
 FA4_MAX_REQUESTS = 16
 FA4_MIN_CONTEXT = 8192
 # Under a FULL cudagraph the host cost is gone, but beyond this many requests at short context FlashAttention 3 is the faster prefix
@@ -113,6 +131,8 @@ class SplitAttentionMetadata:
     fused_scratch: SplitScratch
     # Set by the model state: a graph records the round path once, so it must be the one every replay runs.
     under_graph: bool = False
+    # One of two nano-batches whose kernels share the GPU (nano_batch): the other half's kernels fill an idle SM, so waves are not modelled.
+    nano_half: bool = False
     path: Path | None = None
     round_rows: int | None = None
     lengths: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -262,14 +282,27 @@ def fused_allowed(max_model_len: int) -> bool:
     return choice == "fused" or (choice == "auto" and max_model_len <= FUSED_MAX_MODEL_LEN)
 
 
-def fa4_splits(num_ctas: int, num_key_tiles: int, num_sms: int) -> int:
-    """KV splits for ``num_ctas`` unsplit CTAs: 0 leaves the choice to FlashAttention 4's own heuristic where it fills its waves."""
+def fa4_splits(num_ctas: int, num_key_tiles: int, num_sms: int, alone: bool = True) -> int:
+    """KV splits for ``num_ctas`` unsplit CTAs: 0 leaves the choice to FlashAttention 4's own heuristic where it fills its waves.
+    ``alone``: no other kernel runs beside it."""
+    if alone and num_ctas >= num_sms and num_key_tiles >= FA4_MODEL_MIN_KEY_TILES:
+        return _modelled_splits(num_ctas, num_key_tiles, num_sms)
     if num_ctas >= 2 * num_sms or _wave_fill(num_ctas * max(1, num_sms // num_ctas), num_sms) >= FA4_WAVE_FILL:
         return 0
     for splits in range(2, num_key_tiles // FA4_MIN_TILES_PER_SPLIT + 1):
         if _wave_fill(num_ctas * splits, num_sms) >= FA4_WAVE_FILL:
             return splits
     return 0
+
+
+def _modelled_splits(num_ctas: int, num_key_tiles: int, num_sms: int) -> int:
+    return min(range(1, num_key_tiles // FA4_MIN_TILES_PER_SPLIT + 1), key=lambda splits: (_split_cost(num_ctas, num_key_tiles, num_sms, splits), splits))
+
+
+def _split_cost(num_ctas: int, num_key_tiles: int, num_sms: int, splits: int) -> float:
+    """Key tiles an SM works through, the idle SMs of the last wave weighted by FA4_IDLE_SM_WEIGHT."""
+    waves = num_ctas * splits / num_sms
+    return (waves + FA4_IDLE_SM_WEIGHT * (math.ceil(waves) - waves)) * (-(-num_key_tiles // splits) + FA4_SPLIT_OVERHEAD_TILES)
 
 
 def _wave_fill(num_ctas: int, num_sms: int) -> float:
@@ -372,21 +405,25 @@ def _prefix_attention(impl: Any, query: torch.Tensor, key_cache: torch.Tensor, v
                       keys: str) -> tuple[torch.Tensor, torch.Tensor]:
     if not metadata.prefix_on_fa4:
         return _flash_attention(impl, query, key_cache, value_cache, metadata, keys, False)
-    from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
-
     # FlashAttention 4 picks its KV splits on the host from max_seqlen_k. A capture sees the dummy batch's few keys, so a graph is
     # told the longest context it may replay: it then records enough splits, and each replay divides the real keys among them.
     max_seqlen_k = metadata.max_model_len if metadata.under_graph else metadata.max_seq_len
-    num_splits = fa4_splits(_fa4_ctas(metadata, query.shape[1], key_cache.shape[2]), -(-max_seqlen_k // FA4_TILE[1]), _num_sms(query.device))
-    out, lse = _flash_attn_fwd(query, key_cache, value_cache, cu_seqlens_q=metadata.query_start_loc, seqused_k=metadata.key_lengths(keys),
-                               max_seqlen_q=metadata.max_query_len, max_seqlen_k=max_seqlen_k, page_table=metadata.block_table,
-                               softmax_scale=impl.scale, causal=False, tile_mn=FA4_TILE, return_lse=True, num_splits=num_splits)[:2]
-    return out, lse
+    tile = fa4_tile(metadata.max_query_len * (query.shape[1] // key_cache.shape[2]))
+    num_splits = fa4_splits(_fa4_ctas(metadata, query.shape[1], key_cache.shape[2], tile[0]), -(-max_seqlen_k // tile[1]), _num_sms(query.device),
+                            alone=not metadata.nano_half)
+    return fa4_prefix.forward(query, key_cache, value_cache, metadata.query_start_loc, metadata.key_lengths(keys), metadata.max_query_len, max_seqlen_k,
+                              metadata.block_table, impl.scale, tile, num_splits, use_pdl(query.shape[0]))
 
 
-def _fa4_ctas(metadata: SplitAttentionMetadata, num_heads: int, num_kv_heads: int) -> int:
-    """FlashAttention 4's unsplit CTAs: one per KV head and 128 packed rows of the longest request (its query heads share a CTA)."""
-    return metadata.num_reqs * num_kv_heads * -(-metadata.max_query_len * (num_heads // num_kv_heads) // FA4_TILE[0])
+def fa4_tile(packed_rows: int) -> tuple[int, int]:
+    if packed_rows <= FA4_SMALL_TILE[0]:
+        return FA4_SMALL_TILE
+    return min((FA4_LARGE_TILE, FA4_TILE), key=lambda tile: -(-packed_rows // tile[0]) * tile[0])
+
+
+def _fa4_ctas(metadata: SplitAttentionMetadata, num_heads: int, num_kv_heads: int, tile_rows: int) -> int:
+    """FlashAttention 4's unsplit CTAs: one per KV head and tile of packed rows of the longest request (its query heads share a CTA)."""
+    return metadata.num_reqs * num_kv_heads * -(-metadata.max_query_len * (num_heads // num_kv_heads) // tile_rows)
 
 
 @functools.cache

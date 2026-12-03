@@ -219,12 +219,12 @@ class FastVoronoi(FusedVoronoi):
 
     # -- stages -------------------------------------------------------------- #
 
-    def scan(self, logits: Tensor, tile: int) -> tuple[Tensor, Tensor]:
-        if not (self.split_scan and self._usable()):
+    def scan(self, logits: Tensor, tile: int, splits: int | None = None) -> tuple[Tensor, Tensor]:
+        splits = splits or (self.scan_splits if self.split_scan else 1)
+        if splits <= 1 or not self._usable():
             return _engine.scan_logits(logits, tile)
         n_problems, n_vocab = logits.shape
         n_tiles = -(-n_vocab // tile)
-        splits = self.scan_splits
         chunk = -(-n_tiles // (splits * self.scan_group)) * self.scan_group * tile
         tile_max = torch.empty(n_problems, n_tiles, dtype=logits.dtype, device=logits.device)
         parts = torch.empty(2, n_problems, splits, dtype=torch.float32, device=logits.device)

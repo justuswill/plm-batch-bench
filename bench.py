@@ -24,6 +24,8 @@ ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
 DRAFTS = "vllm:spec_decode_num_drafts"
 PREEMPTIONS = "vllm:num_preemptions"
 LONG_CONTEXT, LONG_CONTEXT_BLOCK_SIZE, SHORT_CONTEXT_BLOCK_SIZE = 2048, 128, 64
+MAX_USERS = 0
+MEMORY_UTILIZATION, LONG_CONTEXT_MEMORY_UTILIZATION, LONG_CONTEXT_MEMORY_MIN_LEN = 0.9, 0.925, 8192
 RELAXED_NUCLEUS = 0.94     # the post-trained setting's relaxed rule, the one the default histogram was measured under
 
 Step = tuple[float, dict[str, int], int, int]     # wall seconds, tokens scheduled per request id, requests arriving, rounds of requests already finished
@@ -36,14 +38,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tokens-per-call", default=str(DEFAULT_HISTOGRAM), help="histogram JSON, or comma-separated weights for 1, 2, ... tokens/call")
     parser.add_argument("--match", choices=("relaxed", "exact"), default="relaxed", help="the acceptance test each round computes before its outcome is replaced by the draw")
     parser.add_argument("--ar", action="store_true", help="plain autoregression instead of PTP")
-    parser.add_argument("--users", type=int, nargs="+", default=[1, 8, 32, 128, 256])
+    parser.add_argument("--users", type=user_count, nargs="+", default=[1, 8, 32, 128, 256], help="batch sizes; 'max' is as many as the KV cache holds")
     parser.add_argument("--prompt-length", type=int, default=1000)
     parser.add_argument("--generate", type=int, default=128, help="tokens generated per user")
     parser.add_argument("--token-budget", type=int, default=16384, help="max_num_batched_tokens, rounded up to whole rounds; a step holds at most budget / width rounds")
     parser.add_argument("--max-num-seqs", type=int, default=1024)
+    parser.add_argument("--seqs-from-memory", action=argparse.BooleanOptionalAction, default=True,
+                        help="cap max_num_seqs at the users the memory budget could hold as KV, and the round graphs with it")
     parser.add_argument("--block-size", type=int, help=f"KV block size; default {LONG_CONTEXT_BLOCK_SIZE} from a max_model_len of {LONG_CONTEXT}, else {SHORT_CONTEXT_BLOCK_SIZE}")
     parser.add_argument("--dtype", default="float16")
-    parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument("--gpu-memory-utilization", type=float,
+                        help=f"default {MEMORY_UTILIZATION}, and {LONG_CONTEXT_MEMORY_UTILIZATION} from a prompt + generate of {LONG_CONTEXT_MEMORY_MIN_LEN} (with --seqs-from-memory)")
     parser.add_argument("--eager", action="store_true", help="no CUDA graphs, no torch.compile")
     parser.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction, default=True,
                         help="schedule and launch the next step while the device runs this one (vLLM's async scheduling)")
@@ -52,7 +57,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out", type=Path, help="write the results here as JSON")
     args = parser.parse_args()
     args.block_size = args.block_size or default_block_size(engine_max_model_len(args, round_width(args)))
+    args.gpu_memory_utilization = args.gpu_memory_utilization or default_memory_utilization(args, args.prompt_length + args.generate)
     return args
+
+
+def default_memory_utilization(args: argparse.Namespace, sequence_length: int) -> float:
+    """At long context the KV cache, not max_num_seqs, bounds the batch, and capping max_num_seqs there frees the graphs, buffers and cached
+    temporaries sized for 1024 requests: 16k, k=5, 108 users peaks at 88.2 instead of 91.8 GiB of 95 at 0.9, AR at 16k at 88.8 without the cap.
+    The KV cache gets most of that back, short of the step's logits, which grow with the round's width: at 0.94, k=10 with 112 users at
+    16k (12k rows, 1.14 GiB of fp16 logits) ran out of memory. 0.925 still holds 28 users at 64k for both modes. Short context keeps 0.9:
+    1024 users of 16k-token steps reach ~95 GiB there. Keyed on prompt + generate, not max_model_len, which grows with the round's width:
+    AR and PTP must get the same setting at the same prompt."""
+    long_context = getattr(args, "seqs_from_memory", True) and sequence_length >= LONG_CONTEXT_MEMORY_MIN_LEN
+    return LONG_CONTEXT_MEMORY_UTILIZATION if long_context else MEMORY_UTILIZATION
+
+
+def user_count(text: str) -> int:
+    return MAX_USERS if text == "max" else int(text)
 
 
 def round_width(args: argparse.Namespace) -> int:
@@ -79,18 +100,32 @@ def build_engine(args: argparse.Namespace, width: int):
     from vllm import LLM
 
     max_model_len = engine_max_model_len(args, width)
-    token_budget = schedulable_budget(args.token_budget, width, args.max_num_seqs, max_model_len)
+    max_num_seqs = min(args.max_num_seqs, users_memory_could_hold(args, max_model_len)) if getattr(args, "seqs_from_memory", True) else args.max_num_seqs
+    token_budget = schedulable_budget(args.token_budget, width, max_num_seqs, max_model_len)
     common = dict(model=str(args.model), load_format="dummy", skip_tokenizer_init=True, dtype=args.dtype, max_model_len=max_model_len,
-                  max_num_seqs=args.max_num_seqs, max_num_batched_tokens=token_budget, gpu_memory_utilization=args.gpu_memory_utilization,
+                  max_num_seqs=max_num_seqs, max_num_batched_tokens=token_budget, gpu_memory_utilization=args.gpu_memory_utilization,
                   block_size=args.block_size, enable_prefix_caching=True, async_scheduling=args.async_scheduling, disable_log_stats=False, enforce_eager=args.eager,
                   hf_overrides={"max_position_embeddings": max_model_len})
     if args.ar:
         common["hf_overrides"]["architectures"] = ["LlamaForCausalLM"]
         return LLM(**common)
     if args.round_graphs:
-        common["compilation_config"] = {"cudagraph_capture_sizes": round_capture_sizes(width, token_budget)}
+        common["compilation_config"] = {"cudagraph_capture_sizes": round_capture_sizes(width, token_budget, max_num_seqs)}
     return LLM(**common, attention_config={"backend": "FLEX_ATTENTION"},
                speculative_config={"method": "custom_class", "model": "plm_batch_bench.speculator.PTPSpeculator", "num_speculative_tokens": width - 1})
+
+
+def users_memory_could_hold(args: argparse.Namespace, max_model_len: int) -> int:
+    """More requests than the whole memory budget holds as KV can never run at once. At long context this bounds max_num_seqs, and with it
+    the graphs captured for batch sizes that cannot occur and the buffers sized by it (16k at 0.925: 115 users instead of 1024)."""
+    import torch
+
+    config = json.loads((args.model / "config.json").read_text())
+    head_dim = config.get("head_dim") or config["hidden_size"] // config["num_attention_heads"]
+    kv_bytes_per_token = 2 * config["num_hidden_layers"] * config["num_key_value_heads"] * head_dim * torch.empty(0, dtype=getattr(torch, args.dtype)).element_size()
+    pages_per_user = -(-max_model_len // args.block_size)
+    memory_budget = torch.cuda.get_device_properties(0).total_memory * args.gpu_memory_utilization
+    return max(1, int(memory_budget // (kv_bytes_per_token * pages_per_user * args.block_size)))
 
 
 def schedulable_budget(token_budget: int, width: int, max_num_seqs: int, max_model_len: int) -> int:
@@ -106,7 +141,7 @@ def whole_rounds(token_budget: int, width: int) -> int:
     return -(-token_budget // width) * width
 
 
-def round_capture_sizes(width: int, token_budget: int) -> list[int]:
+def round_capture_sizes(width: int, token_budget: int, max_num_seqs: int) -> list[int]:
     """vLLM's default sizes up to 512 tokens, every whole number of rounds a step holds (densely at few rounds,
     sparser at many, where padding to the next size wastes less), and the budget itself.
 
@@ -114,7 +149,7 @@ def round_capture_sizes(width: int, token_budget: int) -> list[int]:
     the budget cuts short replays the PIECEWISE graph of the budget.
     """
     defaults = [1, 2, 4, *range(8, 256, 8), *range(256, 513, 16)]
-    max_rounds = token_budget // width
+    max_rounds = min(token_budget // width, max_num_seqs)
     rounds = [*range(1, 17), *range(20, 65, 4), *range(72, max_rounds + 1, 8), max_rounds]
     round_sizes = [count * width for count in rounds if count * width <= token_budget]
     return sorted({*defaults, *round_sizes, token_budget})
@@ -182,7 +217,21 @@ def measure(llm, timer: StepTimer, users: int, args: argparse.Namespace, vocab_s
             "e2e_tokens_per_second": sum(len(output.outputs[0].token_ids) for output in outputs) / elapsed, "seconds": elapsed,
             "measured_tokens_per_call": 1 + (metric(llm, ACCEPTED) - before[ACCEPTED]) / rounds if rounds else 1.0,
             "mean_ttft_ms": 1000 * sum(output.metrics.first_token_latency for output in outputs) / users,
-            "steps": len(timer.steps), "preemptions": int(metric(llm, PREEMPTIONS) - before[PREEMPTIONS])}
+            "steps": len(timer.steps), "preemptions": int(metric(llm, PREEMPTIONS) - before[PREEMPTIONS]), "device_used_gib": device_used_gib(), "torch_reserved_gib": torch_reserved_gib()}
+
+
+def device_used_gib() -> float:
+    """Everything on the device after a timed pass: the caching allocator keeps its peak reserved, so this is close to the peak."""
+    import torch
+
+    free, total = torch.cuda.mem_get_info()
+    return (total - free) / 2**30
+
+
+def torch_reserved_gib() -> float:
+    import torch
+
+    return torch.cuda.memory_reserved() / 2**30
 
 
 def steady_indices(steps: list[Step]) -> list[int]:
@@ -225,20 +274,31 @@ def steady_rates(steps: list[Step], width: int, expected_tokens_per_call: float,
             "ms_between_user_rounds": ms_per_call * users / rounds_per_call, "one_token_rounds": rounds - full, "steady_steps": len(seconds)}
 
 
+def resolve_users(llm, users_list: list[int], capacity: int) -> list[int]:
+    """'max' is as many users as can run at once: the KV cache's capacity, but never more than the engine's max_num_seqs."""
+    concurrent = min(capacity, llm.llm_engine.vllm_config.scheduler_config.max_num_seqs)
+    return [concurrent if users == MAX_USERS else users for users in users_list]
+
+
 def kv_capacity_users(llm, args: argparse.Namespace) -> int:
     config = llm.llm_engine.vllm_config
     blocks_per_user = -(-config.model_config.max_model_len // args.block_size)
     return config.cache_config.num_gpu_blocks // blocks_per_user
 
 
+def kv_cache_tokens(llm) -> int:
+    config = llm.llm_engine.vllm_config.cache_config
+    return config.num_gpu_blocks * config.block_size
+
+
 HEADER = (f"{'users':>6s} {'tok/s':>9s} {'ms/call':>8s} {'median':>8s} {'rounds/call':>11s} {'ms/user rnd':>11s} "
-          f"{'e2e tok/s':>9s} {'tok/call':>8s} {'ttft ms':>8s} {'steady/steps':>12s} {'preempt':>7s}")
+          f"{'e2e tok/s':>9s} {'tok/call':>8s} {'ttft ms':>8s} {'steady/steps':>12s} {'preempt':>7s} {'GiB used':>8s} {'torch':>6s}")
 
 
 def print_row(row: dict) -> None:
     print(f"{row['users']:>6d} {row['tokens_per_second']:>9.0f} {row['ms_per_call']:>8.2f} {row['median_ms_per_call']:>8.2f} {row['rounds_per_call']:>11.1f} "
           f"{row['ms_between_user_rounds']:>11.2f} {row['e2e_tokens_per_second']:>9.0f} {row['measured_tokens_per_call']:>8.2f} {row['mean_ttft_ms']:>8.0f} "
-          f"{row['steady_steps']:>6d}/{row['steps']:<5d} {row['preemptions']:>7d}", flush=True)
+          f"{row['steady_steps']:>6d}/{row['steps']:<5d} {row['preemptions']:>7d} {row['device_used_gib']:>8.1f} {row['torch_reserved_gib']:>6.1f}", flush=True)
 
 
 def main() -> None:
@@ -257,10 +317,10 @@ def main() -> None:
     capacity = kv_capacity_users(llm, args)
     expected = 1.0 if args.ar else expected_tokens_per_call(weights, args.k)
     print(f"{'AR' if args.ar else f'PTP k={args.k} (width {width}), {args.match} match'}, prompt {args.prompt_length}, generate {args.generate}: "
-          f"KV holds {capacity} users; expected tokens/call {expected:.2f}", flush=True)
+          f"KV holds {capacity} users ({kv_cache_tokens(llm)} tokens); expected tokens/call {expected:.2f}", flush=True)
     print(HEADER)
     rows = []
-    for users in args.users:
+    for users in resolve_users(llm, args.users, capacity):
         if users > capacity:
             print(f"{users:>6d} skipped: KV holds {capacity}", flush=True)
             continue

@@ -5,6 +5,7 @@ from typing import Any
 import torch
 from vllm.model_executor.models.llama import LlamaForCausalLM
 
+from . import nano_batch
 from .auxiliary_ptp import build_auxiliary_scheme
 from .fused_swiglu import fuse_swiglu
 from .pdl import enable_inductor_pdl
@@ -28,6 +29,9 @@ class PTPForCausalLM(LlamaForCausalLM):
         """Lays out the step's rounds first, inside the forward, so that a FULL cudagraph replays the layout too."""
         if self.round_inputs is not None:
             inputs_embeds, positions = self.round_inputs.fill(input_ids, positions)
+            halves = nano_batch.nano_batches(self.model, inputs_embeds.shape[0])
+            if halves is not None:
+                return nano_batch.forward(self.model, positions, inputs_embeds, halves)
         return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     @staticmethod

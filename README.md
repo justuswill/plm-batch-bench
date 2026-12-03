@@ -17,7 +17,7 @@ and 128 tokens generated per user. AR is vLLM's plain autoregression on the same
   (+22%), so one user gets 3.97x AR's tok/s. At `k = 4` the overhead is 4-17% at every context.
 - **PLM beats AR in total tok/s everywhere except at short context with many users.** With the best `k` for each cell:
   - up to 16 users, at any context, PLM is 1.9-4.0x AR;
-  - at 16k-64k context, for every user count the KV cache holds, it is 2.0-2.6x AR;
+  - at 16k-64k context, for every user count the KV cache holds, it is 2.0-2.7x AR;
   - at 1k context with 256 or more users, AR wins slightly (PLM is 0.92-0.95x AR).
 - **The best total tok/s comes at many users, as it does for AR.** At 1k context, AR reaches 44.9k tok/s and PLM 41.1k
   (at `k = 2`), both at 1024 users.
@@ -34,11 +34,12 @@ went from 11.3 to 1.84 ms/call at one user and 1k context, and from 211 to 18 ms
 |---|---|---|---|---|---|---|
 | 1k | k=10: 2616 (3.97x) | k=5: 7237 (2.87x) | k=3: 17137 (1.87x) | k=2: 31019 (1.26x) | k=2: 37340 (0.95x) | k=2: 41096 (0.92x) |
 | 4k | k=10: 2301 (3.63x) | k=5: 6340 (2.77x) | k=4: 12862 (1.95x) | k=3: 15859 (1.36x) | k=3: 17261 (1.23x) | – |
-| 16k | k=7: 1844 (3.46x) | k=5: 4731 (2.86x) | k=5: 6844 (2.25x) | k=5: 7510 (2.01x) | – | – |
-| 64k | k=5: 1286 (3.11x) | k=5: 2084 (2.73x) | k=5: 2450 (2.58x) | – | – | – |
+| 16k | k=7: 1894 (3.29x) | k=5: 4864 (2.96x) | k=5: 7061 (2.28x) | k=3: 8035 (2.10x) | – | – |
+| 64k | k=5: 1315 (3.20x) | k=5: 2174 (2.85x) | k=5: 2530 (2.68x) | – | – | – |
 
 A dash is a user count the KV cache cannot hold. The sweep covered `k` = 2-8, 10, 12 and 14. The raw rows of every run
-are in `sweeps/gh200/`, one file per mode, `k` and context.
+are in `sweeps/gh200/`, one file per mode, `k` and context. The 16k and 64k rows here and in the AR table come from the
+long-context grid below (`k` = 3, 4, 5, 7, 10 and AR, round 5, one GPU per mode and context).
 
 ### Measured: AR
 
@@ -46,12 +47,83 @@ are in `sweeps/gh200/`, one file per mode, `k` and context.
 |---|---|---|---|---|---|---|
 | tok/s 1k | 659 | 2526 | 9160 | 24538 | 39504 | 44864 |
 | tok/s 4k | 634 | 2289 | 6581 | 11632 | 14081 | – |
-| tok/s 16k | 534 | 1653 | 3047 | 3733 | – | – |
-| tok/s 64k | 413 | 764 | 950 | – | – | – |
+| tok/s 16k | 576 | 1644 | 3096 | 3831 | – | – |
+| tok/s 64k | 411 | 764 | 945 | – | – | – |
 | ms/call 1k | 1.52 | 1.58 | 1.75 | 2.61 | 6.48 | 22.82 |
 | ms/call 4k | 1.58 | 1.75 | 2.43 | 5.50 | 18.18 | – |
-| ms/call 16k | 1.87 | 2.42 | 5.25 | 17.14 | – | – |
-| ms/call 64k | 2.42 | 5.23 | 16.84 | – | – | – |
+| ms/call 16k | 1.74 | 2.43 | 5.17 | 16.70 | – | – |
+| ms/call 64k | 2.43 | 5.24 | 16.93 | – | – | – |
+
+### Measured: capacity at long context
+
+The KV cache, not `max_num_seqs`, bounds the batch at 16k and 64k. `--seqs-from-memory` caps `max_num_seqs` there, which
+drops the graphs, buffers and cached temporaries sized for 1024 requests, and the KV cache gets the memory back (0.925 instead
+of 0.9, both modes). Each pair below ran in one lease on one GPU, final plugin, at the most users the KV cache holds:
+
+| cell | KV tokens | users | ms/call | tok/s | peak GiB |
+|---|---|---|---|---|---|
+| 16k, `k = 5`, before | 1,801,088 | 108 | 48.83 | 7631 | 91.8 |
+| 16k, `k = 5`, after | 1,852,928 | 111 | 49.11 | 7797 | 90.7 |
+| 64k, `k = 5`, before | 1,800,960 | 27 | 38.20 | 2438 | 91.8 |
+| 64k, `k = 5`, after | 1,852,800 | 28 | 38.67 | 2498 | 90.0 |
+| 16k, AR, before | 1,794,304 | 107 | 27.81 | 3848 | 88.0 |
+| 16k, AR, after | 1,846,144 | 110 | 27.88 | 3945 | 89.9 |
+
+Total tok/s is flat from about 64 users at 16k and 16 users at 64k on, for both modes, so the extra users add capacity
+rather than throughput: the best tok/s at 16k is within 2% anywhere from 80 users to the maximum (`k = 5`: 7600-7800),
+and at 64k `k = 5` gives 2450-2580 from 16 users on. The widest round, `k = 10` at 110 users and 16k, peaks 1.1 GiB short
+of the device; at 0.94 it ran out of memory on its fp16 logits.
+
+### Measured: 16k and 64k, every user count the KV cache holds
+
+`scripts/cluster/grid` at `--generate 128` on the round-5 code, one GPU per mode and context (all on one node, results in
+`plm-runs/grid-r5-merge/`). The KV cache holds 111 PLM users at 16k (110 at `k = 10` and for AR) and 28 at 64k. Each cell
+is ms/call with the overhead over AR's ms/call at the same user count. Modes run on different GPUs, which differ by a few
+percent: the same-lease A/B puts `k = 5` at 64 users and 16k at +68% over AR (28.36 against 16.85 ms), the grid at +73%.
+
+| 16k | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 96 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| `k = 3` | 1.86 (+7%) | 2.06 (+5%) | 2.54 (+4%) | 3.59 (+8%) | 5.74 (+11%) | 10.39 (+13%) | 19.67 (+18%) | 29.13 (+21%) | 33.13 (+19%) |
+| `k = 4` | 1.91 (+10%) | 2.18 (+11%) | 2.76 (+13%) | 4.04 (+22%) | 7.15 (+38%) | 13.59 (+48%) | 25.96 (+55%) | 38.12 (+58%) | 43.29 (+55%) |
+| `k = 5` | 1.92 (+10%) | 2.26 (+15%) | 2.84 (+17%) | 4.40 (+33%) | 7.82 (+51%) | 15.02 (+64%) | 28.84 (+73%) | 42.41 (+76%) | 48.47 (+74%) |
+| `k = 7` | 2.19 (+26%) | 2.70 (+37%) | 4.06 (+67%) | 7.01 (+112%) | 13.35 (+158%) | 25.29 (+176%) | 49.41 (+196%) | 74.23 (+208%) | 85.13 (+205%) |
+| `k = 10` | 2.69 (+55%) | 3.88 (+97%) | 6.39 (+163%) | 12.08 (+265%) | 23.49 (+355%) | 47.09 (+413%) | 92.70 (+455%) | 145.21 (+503%) | 159.68 (+473%) |
+| AR | 1.74 | 1.97 | 2.43 | 3.31 | 5.17 | 9.17 | 16.70 | 24.07 | 27.87 |
+
+| 64k | 1 | 2 | 4 | 8 | 16 | 20 | 24 | 28 (max) |
+|---|---|---|---|---|---|---|---|---|
+| `k = 3` | 2.53 (+4%) | 3.37 (+2%) | 5.16 (-2%) | 8.97 (-4%) | 16.31 (-4%) | 20.72 (-5%) | 24.36 (+0%) | 28.51 (+0%) |
+| `k = 4` | 2.61 (+7%) | 3.63 (+9%) | 6.10 (+17%) | 11.17 (+20%) | 21.04 (+24%) | 26.68 (+23%) | 31.04 (+27%) | 36.24 (+27%) |
+| `k = 5` | 2.62 (+8%) | 3.71 (+12%) | 6.35 (+21%) | 11.59 (+24%) | 21.82 (+29%) | 27.82 (+28%) | 32.08 (+32%) | 37.48 (+32%) |
+| `k = 7` | 3.49 (+44%) | 5.68 (+71%) | 10.18 (+94%) | 19.45 (+108%) | 37.55 (+122%) | 47.05 (+117%) | 56.41 (+132%) | 65.27 (+129%) |
+| `k = 10` | 5.32 (+119%) | 9.18 (+176%) | 17.22 (+229%) | 33.56 (+260%) | 66.26 (+291%) | 83.18 (+283%) | 100.02 (+311%) | 115.77 (+306%) |
+| AR | 2.43 | 3.32 | 5.24 | 9.33 | 16.93 | 21.72 | 24.35 | 28.48 |
+
+Total tok/s:
+
+| 16k | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 96 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| `k = 3` | 1329 | 2394 | 3886 | 5508 | 6889 | 7603 | 8035 | 8138 | **8275** |
+| `k = 4` | 1571 | 2756 | 4355 | 5958 | 6726 | 7079 | 7410 | 7569 | 7706 |
+| `k = 5` | 1801 | 3048 | 4864 | 6275 | 7061 | 7351 | 7657 | 7809 | 7900 |
+| `k = 7` | 1894 | 3065 | 4082 | 4728 | 4965 | 5240 | 5364 | 5356 | 5400 |
+| `k = 10` | 1791 | 2484 | 3019 | 3194 | 3286 | 3279 | 3332 | 3190 | 3324 |
+| AR | 576 | 1017 | 1644 | 2415 | 3096 | 3489 | 3831 | **3988** | 3947 |
+
+| 64k | 1 | 2 | 4 | 8 | 16 | 20 | 24 | 28 (max) |
+|---|---|---|---|---|---|---|---|---|
+| `k = 3` | 976 | 1464 | 1916 | 2202 | 2423 | 2384 | 2433 | 2425 |
+| `k = 4` | 1152 | 1657 | 1970 | 2152 | 2286 | 2253 | 2324 | 2322 |
+| `k = 5` | 1315 | 1860 | 2174 | 2380 | 2530 | 2480 | **2581** | 2577 |
+| `k = 7` | 1186 | 1458 | 1628 | 1704 | 1764 | 1760 | 1762 | 1776 |
+| `k = 10` | 907 | 1052 | 1121 | 1150 | 1165 | 1160 | 1158 | 1167 |
+| AR | 411 | 602 | 764 | 858 | 945 | 921 | **986** | 983 |
+
+The best total tok/s is 8275 at 16k (`k = 3`, 111 users, 2.07x AR's best) and 2581 at 64k (`k = 5`, 24 users, 2.62x).
+`k = 3` costs what AR does at 64k (its 48 packed rows fit FlashAttention 4's 64-row tile) and 4-21% more at 16k. AR no
+longer dips at 64k with 20-24 users: `decode_splits.py` picks KV splits that fill the last SM wave (20 users 28.19 ->
+21.72 ms in the grid), which made PLM's overhead there look smaller in round 4. The recommender below predates these
+numbers: refit it before trusting its choice at 16k and 64k with many users.
 
 ### Measured: PLM at `k = 10` and `k = 4`
 
@@ -71,6 +143,28 @@ step holds at most 149 rounds (token budget 16384), and at `k = 4` at most 820. 
 
 A round of `k` pays off while its overhead stays under the break-even of `E[tokens/call] - 1`. That is +383% at
 `k = 10` (4.83 tokens/call) and +201% at `k = 4` (3.01 tokens/call).
+
+### Measured: the 3B model
+
+`--model models/plm-3b` (hidden 3072, 28 layers, 48 query and 12 KV heads, head dim 64: 86 KB of KV per token, 2.6x the
+1.3B's). Acceptance is the 3B DPO checkpoint's GSM8K histogram under relaxed matching,
+`histograms/plm-3b-dpo-gsm8k-relaxed-k10.json` (6.56 tokens/call at `k = 10`, 4.05 at `k = 5`; exact matching and
+`k = 8, 16` are in `histograms/plm-3b-*`). The sweep ran `k` = 3, 5, 7, 10 and AR at 1k-64k (`sweeps/gh200-3b/`) on the
+round-3 code, before the long-context work above, at the default 0.9 memory utilisation. Its cost-model fit is
+`scripts/cost_model_gh200_3b.json`.
+
+| context \ users | 1 | 4 | 8 | 16 | 32 | 128 | 512 |
+|---|---|---|---|---|---|---|---|
+| 1k | k=10: 2035 (5.46x) | k=7: 4901 (3.41x) | k=5: 7100 (2.66x) | k=3: 9341 (1.88x) | k=3: 11600 (1.33x) | k=3: 16229 (0.88x) | k=3: 17091 (0.74x) |
+| 4k | k=10: 1748 (4.83x) | k=5: 4114 (3.40x) | k=5: 5646 (2.59x) | k=5: 6893 (2.00x) | k=3: 8185 (1.54x) | k=3: 9599 (1.26x) | – |
+| 16k | k=7: 1403 (4.27x) | k=5: 2903 (3.83x) | k=5: 3633 (2.95x) | k=5: 4155 (2.67x) | k=5: 4517 (2.28x) | – | – |
+| 64k | k=5: 900 (3.78x) | k=5: 1332 (4.18x) | k=5: 1516 (3.43x) | – | – | – | – |
+
+Total tok/s with the best `k` (PLM / AR). `k = 5` costs +7% over AR's ms/call at one user at 16k and 64k, +37-78% at 8-32
+users at 16k and +18% at 8 users at 64k. The KV cache holds 58 users at 16k and 14 at 64k; the sweep stopped at 32 and 8.
+AR's 4-user cell at 64k (12.55 ms) is the wave dip `decode_splits.py` now removes, so the 4.18x there overstates PLM.
+With its better acceptance the 3B gains more from PLM than the 1.3B wherever attention or the weight read dominates, and
+it loses to AR at 1k context from 128 users, where the GEMMs are compute bound.
 
 ## What the numbers say
 
@@ -158,8 +252,17 @@ The changes, by part of the step:
 
 - **Attention is split at each request's offset** (`split_attention.py`, `round_attention.py`,
   `paged_round_attention.py`).
-  - The confirmed prefix needs no mask, so it runs on paged FlashAttention: FA3, or FA4 with 128-row tiles and KV
-    splits that fill the GPU's last wave.
+  - The confirmed prefix needs no mask, so it runs on paged FlashAttention: FA3, or FA4 (`fa4_prefix.py`) with KV
+    splits that fill the GPU's last wave. FA4's tile is picked by the round's packed GQA rows: 64 rows up to `k = 3`, else
+    128 or 192, whichever pads less. At few rows FA4 launches with PDL.
+  - From a full wave of CTAs on, at long context, FA4's KV split count minimises a cost model of SM waves at the power
+    cap (k=7 at 64k, 20 users: 51.3 -> 48.1 ms/call). Its split-KV combine runs as one batch of rows: vLLM's varlen combine
+    launched a grid quadratic in the requests. AR's FlashAttention 3 decode gets the same wave treatment
+    (`decode_splits.py`): 20 users at 64k 27.0 -> 22.0 ms/call.
+  - FA4's softmax keeps each row's offset fixed after the first KV block instead of tracking the running maximum
+    (`fa4_offset.py`): no per-block maximum and no output rescale. A block whose exponentials would exceed 2^14 is
+    redone with the usual online softmax. `k = 5`, same lease, two interleaved rounds: 64 users at 16k 29.46 -> 29.10
+    ms/call (AR 17.07), 16 users at 64k 22.24 -> 21.90 (AR 16.76). `PTP_PREFIX_SOFTMAX=max` runs FA4's own softmax.
   - Only the step's own keys need the round mask. A small Triton kernel handles them and merges both halves by
     log-sum-exp.
   - At short context (`max_model_len` up to 2048), one Triton kernel does both halves, walking the prefix pages
@@ -180,6 +283,13 @@ The changes, by part of the step:
   - up to 256 rows, the projections run on quack GEMMs with tiles picked for few rows, and the layer's kernels launch
     with programmatic dependent launch (PDL) so their prologues overlap;
   - from 1024 rows, SwiGLU runs in the epilogue of the gate/up GEMM.
+- **Long context with many requests** (`nano_batch.py`): from 64 requests and 1024 rows at a `max_model_len` of 8192
+  or more, a FULL-graph step runs as two halves on two CUDA streams, so one half's GEMMs overlap the other's attention.
+  The GPU runs at its power cap there, so the gain is 1-3% (16k, `k = 3` at 111 users: 33.49 -> 32.72 ms).
+- **Round end at few rows**: the verify rows' vocabulary passes (shortlist scan, nucleus statistics) split each row
+  over several programs when a step has fewer rows than half the SMs.
+- **Capacity at long context** (`bench.py`): `max_num_seqs` is capped at the users the memory budget could hold as KV,
+  and the round graphs with it; the memory this frees goes to the KV cache (0.925 from 8k context, both modes).
 - **Measurement.** Every engine step is timed, and only steady steps count (see [What bench.py reports](#what-benchpy-reports)).
   AR now runs with async scheduling too, which makes it about 1.5x faster at one user than in the baseline table.
 
@@ -216,10 +326,20 @@ draws keyed by prompt and position.
   - an FA4 variant that keeps Q in registers, for `k = 10` at 16k-64k;
   - prefetching page indices in the fused attention kernel;
   - folding the norms into quack's GEMM epilogues;
-  - PDL through FA4 and its combine step, which currently break the launch chain at long context;
+  - PDL through FA4's split-KV combine (with FA4 signalling its dependents early it cost 2% at one user and 64k);
   - the fused attention for `k = 4` at 820 short requests, which is bound by its prefix KV reads.
-- **Memory.** vLLM's memory profiling does not account for the round-end graphs, so the engine ends up near 95 of
-  95 GiB against its 85.5 GiB target. It has not failed, but a larger token budget or model may.
+- **Memory.** vLLM's memory profiling does not account for the CUDA graphs or the step's logits, so at short context the
+  engine ends up near 95 of 95 GiB against its 85.5 GiB target. At long context the cap on `max_num_seqs` frees 3.6 GiB
+  (16k, k=5, 108 users: 91.8 -> 88.2 GiB), most of which goes back to the KV cache (0.925). The logits of a step are fp16
+  for every row: k=10 at 112 users and 16k is 1.14 GiB, which ran out of memory at 0.94.
+- **The long-context prefix of a 128-row round tile is power bound, not schedule bound.** At `k = 5` (120 packed rows,
+  head dim 64) FA4 reads the KV at ~2.5 TB/s sustained against AR's ~3.1, and every 32 KB KV block costs ~2050 SM cycles
+  (tensor ~1024 + MUFU ~1024, not overlapped). Shortening the chain does not pay: issuing each block's QK GEMM one block
+  ahead (two score accumulators, 3 KV stages) ran at the same 849-851 us a layer as the plain loop (64 users at 16k), and
+  replacing every exponential by one FFMA (a timing probe with wrong results) cut the cycles by ~22% but dropped the SM
+  clock from 1200 to 960-1005 MHz at the same ~550 W, for 6% less time (820-835 against 873 us). The energy per KV byte
+  of 120 rows of fp16 tensor work (211-224 pJ against AR's ~178) sets the rate; a faster prefix needs less energy per
+  byte, e.g. fewer padded or redundant rows, not more overlap.
 - **`k > 10`** uses the `k = 10` histogram censored at 10. Measure a histogram at the larger `k` before trusting a
   recommendation there.
 - **Noise:**
@@ -245,13 +365,15 @@ uv run python bench.py --ar --users 1 16 64 256 --prompt-length 1000            
 | `--k` | future tokens per round: `k` verify rows plus `k` hypothesis blocks of `k` rows, width `k*k + k` |
 | `--tokens-per-call` | a histogram JSON (`{"tokens_per_call": {"1": count, ...}}`) or comma-separated weights for 1, 2, ... tokens/call. Mass beyond `k` is moved onto `k` |
 | `--model` | a directory holding a PTP `config.json`: `models/plm-1.3b` (default) or `models/plm-3b` |
-| `--users` | the batch sizes to measure. Any above what the KV cache holds are skipped |
+| `--users` | the batch sizes to measure; `max` is as many as the KV cache holds. Any above that are skipped |
 | `--prompt-length`, `--generate` | the context per user, and the tokens generated per user (default 128) |
 | `--token-budget` | `max_num_batched_tokens` (default 16384), rounded up to whole rounds (16390, 149 rounds, at `k = 10`), capped at whole rounds of `max_num_seqs * max_model_len` |
 | `--match` | the acceptance test each round computes before the draw replaces its outcome: `relaxed` (nucleus 0.94, default) or `exact` |
 | `--async-scheduling` | vLLM's async scheduling, default on; `--no-async-scheduling` for the synchronous engine |
 | `--round-graphs` | PTP: capture FULL CUDA graphs for every whole number of rounds up to the token budget, not only vLLM's sizes up to 512 tokens (default on). About 2 GiB of graph memory |
 | `--block-size` | KV block size: 128 when `max_model_len` is 2048 or more, else 64 |
+| `--seqs-from-memory` | cap `max_num_seqs` (and the round graphs) at the users the memory budget could hold as KV (default on; 16k: 115 instead of 1024) |
+| `--gpu-memory-utilization` | 0.9, and 0.925 from a `max_model_len` of 8192 when `--seqs-from-memory` is on (both modes alike) |
 
 Environment switches, for checks and A/Bs (every default is the fast path):
 
@@ -259,10 +381,14 @@ Environment switches, for checks and A/Bs (every default is the fast path):
 | --- | --- |
 | `PTP_ATTENTION` | `split` (default), `flex` (FlexAttention under the round mask, the original path), or `check` (eager only) |
 | `PTP_PREFIX_KERNEL` | the prefix half's kernel: `auto` (default), `fa3`, `fa4`, or `fused` (`paged_round_attention` for both halves at any context) |
+| `PTP_PREFIX_SOFTMAX` | FA4 prefix softmax: `offset` (default, `fa4_offset.py`: a fixed per-row offset after the first KV block) or `max` (FlashAttention 4's own online softmax) |
 | `PLM_ROUND_END_GRAPHS` | `0` runs the same round-end kernels eagerly |
 | `PLM_FUSED_SWIGLU` | `0` keeps vLLM's MLP |
 | `PLM_SMALL_GEMM` | `0` keeps cuBLAS for every projection |
 | `PLM_PDL` | `0` turns programmatic dependent launch off |
+| `PLM_SPLIT_SCAN`, `PLM_SPLIT_NUCLEUS` | `0` reads each verify row's vocabulary with one program in the round end's scan and nucleus statistics, also at a few rows |
+| `PLM_DECODE_SPLITS` | `0` keeps vLLM's own KV split count for AR's FlashAttention 3 decode (default: the fewest splits of at least 4096 keys that fill the last SM wave to 90%: it changes 20-28 users at 64k and 24-40 at 16k) |
+| `PLM_NANO_BATCH` | `0` keeps one batch per step; `force` splits every FULL-graph step of two or more requests into two nano-batches on two streams (default: 64 or more requests and 1024 or more rows at a `max_model_len` of 8192 or more) |
 | `PLM_TEACHER` | `record:PATH` or `replay:PATH`, the lockstep teacher (set by `parity.py --teacher`) |
 
 ### What bench.py reports
@@ -330,15 +456,21 @@ Both histograms are censored at their own `k`: the last bin is `P(tokens/call >=
 | `plm_batch_bench/round.py`, `batched.py`, `state.py` | round state per request slot, what each request does in a step, the step's inputs and attention metadata |
 | `plm_batch_bench/round_inputs.py`, `round_inputs_kernels.py`, `pinned_staging.py` | the round inputs built on the device, persistent host staging |
 | `plm_batch_bench/mask.py` | the batched round mask (the FlexAttention path and the round kernels' tables) |
-| `plm_batch_bench/split_attention.py`, `round_attention.py`, `paged_round_attention.py`, `attention_check.py` | the split attention, the round-key kernel, the fused short-context kernel, and the check mode |
+| `plm_batch_bench/split_attention.py`, `fa4_prefix.py`, `fa4_offset.py`, `round_attention.py`, `paged_round_attention.py`, `attention_check.py` | the split attention, FA4's prefix call (with PDL and the one-batch combine), its max-free softmax, the round-key kernel, the fused short-context kernel, and the check mode |
 | `plm_batch_bench/sampler.py`, `round_end.py`, `round_kernels.py`, `exact_topk.py` | the round end (verify decode, acceptance test, argmax, then the draw), its CUDA graphs and kernels |
 | `plm_batch_bench/auxiliary_ptp.py`, `iterate_assignment_ptp.py`, `iterate_fast_ptp.py`, `iterate_fused_ptp.py` | the checkpoint's auxiliary scheme and its iterate decode engines |
 | `plm_batch_bench/model.py`, `rope_kv.py`, `small_gemm.py`, `pdl.py`, `fused_swiglu.py` | the PTP model and its fused forward kernels |
+| `plm_batch_bench/nano_batch.py` | a long-context step of many requests as two nano-batches on two streams |
 | `plm_batch_bench/speculator.py` | hands vLLM each request's next drafts. No second forward |
+| `plm_batch_bench/decode_splits.py` | AR's FlashAttention 3 decode: KV splits that fill the SM waves |
 | `plm_batch_bench/patches.py` | the vLLM patches: the V2 runner for a custom speculator, async scheduling with device drafts, graph sizes |
 | `plm_batch_bench/teacher.py`, `parity_weights.py` | the lockstep teacher, and the seeded weights for `parity.py` |
 | `scripts/cost_model.py`, `cost_model_gh200.json`, `recommend_k.py` | the step-time model, its GH200 fit, and the `k` recommender |
 | `scripts/profile_cell.py`, `host_profile.py` | the torch profiler over one cell; host time per step |
+| `scripts/prefix_roofline.py` | the prefix attention's KV TB/s and TFLOP/s per kernel configuration, beside the KV-read floor and AR's decode |
+| `scripts/check_offset_softmax.py`, `check_add_rms_norm.py`, `check_rope_kv.py` | fp32 component checks of the max-free prefix softmax, the fused add + RMSNorm and the RoPE + KV write |
+| `scripts/diag/` | measurement tools for the power-capped GPU (round 5): `kernel_driver.py sustain` (CUDA-graph replays per kernel config with NVML clock, power and pJ per KV byte), ncu/nsys wrappers, SASS stall tables, the FA4 clock64 timeline and schedule variants, and the round-5 gate and A/B scripts. Nsight Compute/Systems live in `/iopsstor/scratch/cscs/jcwill/tools` (see its README) |
+| `scripts/overlap_probe.py`, `gemm_tiles.py` | attention beside GEMMs on two streams, and GEMM tiles at 480-2880 rows with their energy, outside the engine |
 | `scripts/table.py`, `latex_table.py` | markdown tables and the table image from a directory of bench JSON |
 | `scripts/cluster/` | for CSCS clariden. `cssh`, `sync`: ssh and rsync through the jump host. `launch`: one command on an exclusively leased GH200 of a holder job. `abab`: an interleaved A/B on one GPU. `grid`: the context x users grid, one GPU per context |
 | `sweeps/gh200/` | the final `k` sweep and AR, one JSON per mode, `k` and context |

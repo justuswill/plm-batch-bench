@@ -10,6 +10,7 @@ the model's own acceptance count, the drawn count, the emitted tokens and the ne
 from __future__ import annotations
 
 import functools
+import os
 
 import torch
 import triton
@@ -21,6 +22,10 @@ from triton.language.extra import libdevice
 SPLIT_TILES = ((1, 16384, 16), (4, 8192, 8))  # (rows per SM at most, block, warps); beyond them 4096 and 4 warps
 SPLIT_BLOCK = 4096
 NUCLEUS_BLOCK = 2048
+NUCLEUS_SPLIT_BLOCK = 1024
+NUCLEUS_MAX_SPLITS = 32
+SPLIT_NUCLEUS_ENV = "PLM_SPLIT_NUCLEUS"
+SPLIT_SCAN_ENV = "PLM_SPLIT_SCAN"
 
 
 @triton.jit
@@ -106,11 +111,75 @@ def _nucleus_kernel(verify_ptr, pending_ptr, in_nucleus_ptr, n_vocab, verify_str
     tl.store(in_nucleus_ptr + round_index * (K - 1) + position, in_nucleus.to(tl.int8))
 
 
+@triton.jit
+def _nucleus_part_kernel(verify_ptr, pending_ptr, parts_ptr, n_vocab, verify_stride, part_length, K: tl.constexpr, SPLITS: tl.constexpr, BLOCK: tl.constexpr):
+    """One pass over a slice of a row: its peak, and the softmax mass below it and above the pending token's logit, both relative to that peak."""
+    round_index = tl.program_id(0)
+    position = tl.program_id(1)
+    part = tl.program_id(2)
+    row = verify_ptr + (round_index * K + position).to(tl.int64) * verify_stride
+    own_logit = tl.load(row + tl.load(pending_ptr + round_index * (K - 1) + position)).to(tl.float32)
+    peak = tl.full((), float("-inf"), tl.float32)
+    total = tl.zeros((), tl.float32)
+    ahead = tl.zeros((), tl.float32)
+    end = tl.minimum((part + 1) * part_length, n_vocab)
+    for start in range(part * part_length, end, BLOCK):
+        offsets = start + tl.arange(0, BLOCK)
+        values = tl.load(row + offsets, mask=offsets < end, other=float("-inf")).to(tl.float32)
+        new_peak = tl.maximum(peak, tl.max(values))
+        rescale = libdevice.exp(peak - new_peak)
+        weights = libdevice.exp(values - new_peak)
+        total = total * rescale + tl.sum(weights)
+        ahead = ahead * rescale + tl.sum(tl.where(values > own_logit, weights, 0.0))
+        peak = new_peak
+    out = parts_ptr + ((round_index * (K - 1) + position) * SPLITS + part) * 3
+    tl.store(out, peak)
+    tl.store(out + 1, total)
+    tl.store(out + 2, ahead)
+
+
+@triton.jit
+def _nucleus_combine_kernel(verify_ptr, pending_ptr, parts_ptr, in_nucleus_ptr, verify_stride, threshold, K: tl.constexpr, SPLITS: tl.constexpr):
+    round_index = tl.program_id(0)
+    position = tl.program_id(1)
+    row = verify_ptr + (round_index * K + position).to(tl.int64) * verify_stride
+    own_logit = tl.load(row + tl.load(pending_ptr + round_index * (K - 1) + position)).to(tl.float32)
+    parts = parts_ptr + (round_index * (K - 1) + position) * SPLITS * 3 + tl.arange(0, SPLITS) * 3
+    part_peak = tl.load(parts)
+    peak = tl.max(part_peak)
+    scale = tl.where(part_peak > float("-inf"), libdevice.exp(part_peak - peak), 0.0)
+    mass_ahead = tl.sum(tl.load(parts + 2) * scale) / tl.sum(tl.load(parts + 1) * scale)
+    in_nucleus = (mass_ahead < threshold) | (own_logit >= peak)
+    tl.store(in_nucleus_ptr + round_index * (K - 1) + position, in_nucleus.to(tl.int8))
+
+
 def nucleus(verify_logits: torch.Tensor, n_vocab: int, pending: torch.Tensor, threshold: float, in_nucleus_out: torch.Tensor) -> None:
     """``in_nucleus_out[r, i]``: chained token ``pending[r, i]`` lies inside verify row ``r * k + i``'s nucleus, or is its top token."""
     n_rounds, chain = pending.shape
+    splits = row_splits(n_rounds * chain, verify_logits.device, NUCLEUS_MAX_SPLITS) if os.environ.get(SPLIT_NUCLEUS_ENV, "1") != "0" else 1
+    if splits > 1:
+        _split_nucleus(verify_logits, n_vocab, pending, threshold, in_nucleus_out, splits)
+        return
     _nucleus_kernel[(n_rounds, chain)](verify_logits, pending, in_nucleus_out, n_vocab, verify_logits.stride(0), threshold,
                                        K=chain + 1, BLOCK=NUCLEUS_BLOCK, num_warps=4)
+
+
+def row_splits(num_rows: int, device: torch.device, max_splits: int) -> int:
+    """Vocabulary slices per row (a power of two), so that a round end of a few rows still spreads a pass over the vocabulary across the SMs.
+    A one-user round end read each row with one program on one SM: the nucleus statistics of k=4 took ~50 us. Slicing changes only the order
+    of fp32 sums (``PLM_SPLIT_NUCLEUS=0``, ``PLM_SPLIT_SCAN=0``: one program a row)."""
+    sms = _multiprocessors(device.index if device.index is not None else torch.cuda.current_device())
+    return min(max_splits, triton.next_power_of_2(sms // num_rows + 1) // 2) if 0 < 2 * num_rows <= sms else 1
+
+
+def _split_nucleus(verify_logits: torch.Tensor, n_vocab: int, pending: torch.Tensor, threshold: float, in_nucleus_out: torch.Tensor, splits: int) -> None:
+    n_rounds, chain = pending.shape
+    parts = torch.empty(n_rounds, chain, splits, 3, dtype=torch.float32, device=verify_logits.device)
+    part_length = -(-n_vocab // (splits * NUCLEUS_SPLIT_BLOCK)) * NUCLEUS_SPLIT_BLOCK
+    _nucleus_part_kernel[(n_rounds, chain, splits)](verify_logits, pending, parts, n_vocab, verify_logits.stride(0), part_length, K=chain + 1, SPLITS=splits,
+                                                    BLOCK=NUCLEUS_SPLIT_BLOCK, num_warps=4)
+    _nucleus_combine_kernel[(n_rounds, chain)](verify_logits, pending, parts, in_nucleus_out, verify_logits.stride(0), threshold, K=chain + 1, SPLITS=splits,
+                                               num_warps=1)
 
 
 @triton.jit

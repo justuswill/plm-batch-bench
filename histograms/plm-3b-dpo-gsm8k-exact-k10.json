@@ -1,0 +1,17 @@
+{
+ "tokens_per_call": {
+  "1": 12421,
+  "2": 5712,
+  "3": 4340,
+  "4": 3521,
+  "5": 2876,
+  "6": 2605,
+  "7": 2190,
+  "8": 1982,
+  "9": 1898,
+  "10": 13905
+ },
+ "source": "3B PTP DPO checkpoint prakhar-dpo-ptp-3b-s16-lr5e-7-ep6-iter_0019980, GSM8K test, the first 861 of 1319 prompts (complete per-call records), 512 max tokens, fp16, --mode fast, exact matching, k=10; last call of each prompt clipped at EOS/512",
+ "calls": 51450,
+ "mean_tokens_per_call": 5.2143
+}

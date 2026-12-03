@@ -9,9 +9,12 @@ _METHOD = "custom_class"
 
 def install() -> None:
     """Idempotent; vLLM may load plugins once per spawned process."""
+    from . import decode_splits
+
     _allow_custom_class_on_v2()
     _allow_async_scheduling()
     _route_init_speculator()
+    decode_splits.install()
 
 
 def _allow_async_scheduling() -> None:

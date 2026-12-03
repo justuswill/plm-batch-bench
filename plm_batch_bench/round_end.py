@@ -25,7 +25,7 @@ from .exact_topk import exact_topk
 from .exact_topk import supports as exact_topk_supports
 from .iterate_fast_ptp import FastVoronoi
 from .round import RoundStates
-from .round_kernels import assignment_argmin, finish_rounds, gather_rounds, nucleus, split_round_logits
+from .round_kernels import SPLIT_SCAN_ENV, assignment_argmin, finish_rounds, gather_rounds, nucleus, row_splits, split_round_logits
 
 GRAPHS_ENV = "PLM_ROUND_END_GRAPHS"
 # vLLM pads the lm_head to a multiple of 64 rows; the engine's 64-wide tiles read the padded row in place.
@@ -33,8 +33,8 @@ VOCAB_PAD = 64
 
 
 class RoundVoronoi(FastVoronoi):
-    """``FastVoronoi`` with the final argmin as one Triton kernel instead of a shape-specialised ``torch.compile``, and the shortlist's
-    top-k's as Triton sorts for a few rows."""
+    """``FastVoronoi`` with the final argmin as one Triton kernel instead of a shape-specialised ``torch.compile``, the shortlist's
+    top-k's as Triton sorts for a few rows, and its scan split over the vocabulary for a few rows."""
 
     def argmin(self, tokens: torch.Tensor, bias: torch.Tensor, chunk: int = 2048) -> torch.Tensor:
         return assignment_argmin(self.table, tokens, bias)
@@ -42,6 +42,13 @@ class RoundVoronoi(FastVoronoi):
     def topk(self, x: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
         """The shortlist's two top-k's, as Triton sorts with torch's exact output where a round end has few rows."""
         return exact_topk(x, k) if exact_topk_supports(x, k) else x.topk(k, dim=-1)
+
+    def scan(self, logits: torch.Tensor, tile: int, splits: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """A round end of a few rows splits each row's vocabulary over several programs (``row_splits``), which changes only the order
+        of the normaliser's fp32 sum."""
+        if splits is None and os.environ.get(SPLIT_SCAN_ENV, "1") != "0":
+            splits = row_splits(logits.shape[0], logits.device, self.scan_splits)
+        return super().scan(logits, tile, splits)
 
 
 def use_round_engine(scheme, output_weight: torch.Tensor) -> None:

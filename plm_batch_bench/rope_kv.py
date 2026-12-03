@@ -36,7 +36,8 @@ def _rotate(x_low, x_high, cos, sin):
 @triton.jit
 def _rope_kv_kernel(qkv_ptr, positions_ptr, cos_sin_ptr, query_ptr, key_ptr, key_cache_ptr, value_cache_ptr, slot_ptr, num_slots, qkv_row_stride, block_size,
                     key_block_stride, key_slot_stride, key_head_stride, value_block_stride, value_slot_stride, value_head_stride,
-                    NUM_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr, HEAD_SIZE: tl.constexpr, PDL: tl.constexpr):
+                    NUM_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr, NUM_HEADS_PADDED: tl.constexpr, NUM_KV_HEADS_PADDED: tl.constexpr, HEAD_SIZE: tl.constexpr,
+                    PDL: tl.constexpr):
     if PDL:
         # Before the wait: a kernel that waits on this one waits for its completion, which follows this wait, so the attention
         # kernel can start prefetching its prefix pages while the qkv projection finishes.
@@ -49,19 +50,23 @@ def _rope_kv_kernel(qkv_ptr, positions_ptr, cos_sin_ptr, query_ptr, key_ptr, key
     cos = tl.load(cos_sin_ptr + position * HEAD_SIZE + half).to(tl.float32)
     sin = tl.load(cos_sin_ptr + position * HEAD_SIZE + HALF + half).to(tl.float32)
 
-    query_offsets = tl.arange(0, NUM_HEADS)[:, None] * HEAD_SIZE + half
+    # Head counts need not be powers of two (the 3B has 48 query and 12 KV heads): pad the range and mask.
+    query_head = tl.arange(0, NUM_HEADS_PADDED)[:, None]
+    query_mask = (query_head < NUM_HEADS) & (half < HALF)
+    query_offsets = query_head * HEAD_SIZE + half
     query_in = qkv_ptr + row * qkv_row_stride + query_offsets
-    query_low, query_high = _rotate(tl.load(query_in), tl.load(query_in + HALF), cos, sin)
+    query_low, query_high = _rotate(tl.load(query_in, mask=query_mask), tl.load(query_in + HALF, mask=query_mask), cos, sin)
     query_out = query_ptr + row * (NUM_HEADS * HEAD_SIZE) + query_offsets
-    tl.store(query_out, query_low.to(query_ptr.dtype.element_ty))
-    tl.store(query_out + HALF, query_high.to(query_ptr.dtype.element_ty))
+    tl.store(query_out, query_low.to(query_ptr.dtype.element_ty), mask=query_mask)
+    tl.store(query_out + HALF, query_high.to(query_ptr.dtype.element_ty), mask=query_mask)
 
-    kv_head = tl.arange(0, NUM_KV_HEADS)[:, None]
+    kv_head = tl.arange(0, NUM_KV_HEADS_PADDED)[:, None]
+    kv_mask = (kv_head < NUM_KV_HEADS) & (half < HALF)
     key_in = qkv_ptr + row * qkv_row_stride + NUM_HEADS * HEAD_SIZE + kv_head * HEAD_SIZE + half
-    key_low, key_high = _rotate(tl.load(key_in), tl.load(key_in + HALF), cos, sin)
+    key_low, key_high = _rotate(tl.load(key_in, mask=kv_mask), tl.load(key_in + HALF, mask=kv_mask), cos, sin)
     key_rotated = key_ptr + row * (NUM_KV_HEADS * HEAD_SIZE) + kv_head * HEAD_SIZE + half
-    tl.store(key_rotated, key_low.to(key_ptr.dtype.element_ty))
-    tl.store(key_rotated + HALF, key_high.to(key_ptr.dtype.element_ty))
+    tl.store(key_rotated, key_low.to(key_ptr.dtype.element_ty), mask=kv_mask)
+    tl.store(key_rotated + HALF, key_high.to(key_ptr.dtype.element_ty), mask=kv_mask)
     if row >= num_slots:
         return
     slot = tl.load(slot_ptr + row)
@@ -69,12 +74,13 @@ def _rope_kv_kernel(qkv_ptr, positions_ptr, cos_sin_ptr, query_ptr, key_ptr, key
         return
     block, offset = slot // block_size, slot % block_size
     key_out = key_cache_ptr + block * key_block_stride + offset * key_slot_stride + kv_head * key_head_stride + half
-    tl.store(key_out, key_low.to(key_cache_ptr.dtype.element_ty))
-    tl.store(key_out + HALF, key_high.to(key_cache_ptr.dtype.element_ty))
+    tl.store(key_out, key_low.to(key_cache_ptr.dtype.element_ty), mask=kv_mask)
+    tl.store(key_out + HALF, key_high.to(key_cache_ptr.dtype.element_ty), mask=kv_mask)
 
     dim = tl.arange(0, HEAD_SIZE)[None, :]
-    value = tl.load(qkv_ptr + row * qkv_row_stride + (NUM_HEADS + NUM_KV_HEADS) * HEAD_SIZE + kv_head * HEAD_SIZE + dim)
-    tl.store(value_cache_ptr + block * value_block_stride + offset * value_slot_stride + kv_head * value_head_stride + dim, value)
+    value_mask = (kv_head < NUM_KV_HEADS) & (dim < HEAD_SIZE)
+    value = tl.load(qkv_ptr + row * qkv_row_stride + (NUM_HEADS + NUM_KV_HEADS) * HEAD_SIZE + kv_head * HEAD_SIZE + dim, mask=value_mask)
+    tl.store(value_cache_ptr + block * value_block_stride + offset * value_slot_stride + kv_head * value_head_stride + dim, value, mask=value_mask)
 
 
 def rope_and_write_cache(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, key_cache: torch.Tensor, value_cache: torch.Tensor,
@@ -89,7 +95,8 @@ def rope_and_write_cache(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cac
         _rope_kv_kernel[(rows,)](
             qkv, positions, cos_sin_cache, query, key, key_cache, value_cache, slot_mapping, slot_mapping.shape[0], qkv.stride(0), key_cache.shape[1],
             *key_cache.stride()[:3], *value_cache.stride()[:3],
-            NUM_HEADS=num_heads, NUM_KV_HEADS=num_kv_heads, HEAD_SIZE=head_size, PDL=use_pdl(rows), num_warps=4, launch_pdl=use_pdl(rows),
+            NUM_HEADS=num_heads, NUM_KV_HEADS=num_kv_heads, NUM_HEADS_PADDED=triton.next_power_of_2(num_heads),
+            NUM_KV_HEADS_PADDED=triton.next_power_of_2(num_kv_heads), HEAD_SIZE=head_size, PDL=use_pdl(rows), num_warps=4, launch_pdl=use_pdl(rows),
         )
     return query, key
 
