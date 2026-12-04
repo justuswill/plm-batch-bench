@@ -340,6 +340,16 @@ draws keyed by prompt and position.
   clock from 1200 to 960-1005 MHz at the same ~550 W, for 6% less time (820-835 against 873 us). The energy per KV byte
   of 120 rows of fp16 tensor work (211-224 pJ against AR's ~178) sets the rate; a faster prefix needs less energy per
   byte, e.g. fewer padded or redundant rows, not more overlap.
+- **An fp8 (e4m3) KV cache helps AR more than PLM, so it is not adopted** (round 6, same-lease A/Bs and a 16k/64k grid).
+  - **Capacity doubles in both modes:** 16k goes from 111 to 222 users, 64k from 28 to 56.
+  - **AR gains most:** 19-31% less ms/call from 16 users on, and +46-53% best total tok/s.
+  - **PLM gains only at `k = 3`:** 14-24% less ms/call and +32-33% best tok/s.
+  - **`k >= 4` gains nothing per call.** vLLM 0.26's FA4 has no fp8 path on SM90, and FA3's fp8 forward uses a 192-row tile,
+    so `k = 5`'s prefix takes 769 µs a layer against 742 on fp16 FA4. Over AR, `k = 5` at 16k and 64 users goes from +64%
+    to +140%.
+  - **PLM's lead at the best tok/s shrinks:** 2.07x to 1.90x at 16k and 2.62x to 2.30x at 64k.
+  - **What would change it:** an fp8 FA4 SM90 prefix with 128-row tiles, estimated ~25% under fp16 FA4. That would only hold
+    PLM's lead, not widen it.
 - **`k > 10`** uses the `k = 10` histogram censored at 10. Measure a histogram at the larger `k` before trusting a
   recommendation there.
 - **Noise:**
