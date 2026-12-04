@@ -4,6 +4,7 @@ Every round runs the real round end: the auxiliary decode of each user's verify 
 against its pending chain (exact match, or the relaxed nucleus test), and the argmax of every hypothesis row.
 Only its outcome, ``num_correct``, is then replaced by a draw from ``AcceptanceOverride``. So the round's
 shape, compute, KV rollback and emitted-token count are the real ones, while the tokens mean nothing.
+In real mode (``acceptance.REAL_OUTCOME_ENV``) the round keeps its own ``num_correct``.
 """
 
 from __future__ import annotations
@@ -92,13 +93,14 @@ class RoundSampler:
         hyp_tokens = logits[starts[:, None] + torch.arange(n_hyp, width, device=device)].argmax(dim=-1)
         verify_logits = logits[verify_index]
         verify_tokens = self._decode(verify_logits, hidden[verify_index], self._verify_aux(states, n_hyp)).view(len(group), n_hyp)
-        if self.teacher is not None:
-            hyp_tokens, verify_tokens = self._lockstep(states, logits, starts[:, None] + torch.arange(width, device=device), n_hyp, verify_tokens)
         pending = torch.stack([state.pending for state in states])
         accepted = self._accepted(verify_logits.view(len(group), n_hyp, -1), verify_tokens, pending)
-        # The model's own decision, computed for its cost exactly as the real round computes it, then replaced by the draw.
-        accepted.to(torch.int64).cumprod(dim=1).sum(dim=1)
-        num_correct = self.acceptance.num_correct(torch.stack([state.draw_seed for state in states]), torch.stack([state.base_t for state in states]), n_hyp)
+        if self.teacher is not None:
+            hyp_tokens, verify_tokens, accepted = self._lockstep(states, logits, starts[:, None] + torch.arange(width, device=device), n_hyp, verify_tokens, accepted)
+        # The model's own decision, computed exactly as the real round computes it; the draw replaces it unless the outcome is real.
+        model_num_correct = accepted.to(torch.int64).cumprod(dim=1).sum(dim=1)
+        num_correct = self.acceptance.num_correct(torch.stack([state.draw_seed for state in states]), torch.stack([state.base_t for state in states]), n_hyp,
+                                                  model_num_correct)
         # Emitted before recording: ``pending`` views the buffers record_rounds overwrites.
         output.emit_rounds([step.row for step in group], pending, verify_tokens, num_correct, width)
         record_rounds(states, hyp_tokens, num_correct)
@@ -122,13 +124,14 @@ class RoundSampler:
         result = self.steady.run(logits, [int(bounds[step.row]) for step in group], slots)
         output.emit_counts([step.row for step in group], result["sampled"], result["num_sampled"], result["num_rejected"])
 
-    def _lockstep(self, states: list, logits: torch.Tensor, rows: torch.Tensor, n_hyp: int, verify_tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Hand this round's rows to the teacher (``teacher.py``) and go on with the tokens it returns."""
+    def _lockstep(self, states: list, logits: torch.Tensor, rows: torch.Tensor, n_hyp: int, verify_tokens: torch.Tensor,
+                  accepted: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Hand this round's rows to the teacher (``teacher.py``) and go on with the tokens and acceptance it returns."""
         seeds = torch.stack([state.draw_seed for state in states])
         bases = torch.stack([state.base_t for state in states])
         round_logits = logits[rows]
-        row_argmax, verify_tokens = self.teacher.exchange(seeds, bases, round_logits.argmax(dim=-1), round_logits.amax(dim=-1), verify_tokens)
-        return row_argmax[:, n_hyp:], verify_tokens
+        row_argmax, verify_tokens, accepted = self.teacher.exchange(seeds, bases, round_logits.argmax(dim=-1), round_logits.amax(dim=-1), verify_tokens, accepted)
+        return row_argmax[:, n_hyp:], verify_tokens, accepted
 
     def _verify_aux(self, states: list, n_hyp: int) -> torch.Tensor:
         """Verify row ``i`` of a request reads the auxiliary of the output position it decodes."""

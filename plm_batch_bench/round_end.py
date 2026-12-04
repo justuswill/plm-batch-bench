@@ -69,6 +69,7 @@ class SteadyRoundEnd:
         self.teacher = teacher
         self.uniforms = acceptance.uniforms
         self.cdf = acceptance.cdfs[k].contiguous()
+        self.real_outcome = acceptance.real_outcome
         self.use_graphs = os.environ.get(GRAPHS_ENV, "1") != "0" and teacher is None
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.warmed: set[int] = set()
@@ -87,7 +88,7 @@ class SteadyRoundEnd:
         if self.teacher is None:
             self._replay(n_rounds)
         else:
-            self._compute(n_rounds, lambda verify_tokens: self._lockstep(logits, starts, n_rounds, verify_tokens))
+            self._compute(n_rounds, lambda verify_tokens, in_nucleus: self._lockstep(logits, starts, n_rounds, verify_tokens, in_nucleus))
         outputs = {name: buffer[:n_rounds] for name, buffer in self.outputs.items()}
         if self.nucleus_threshold is not None:
             outputs["in_nucleus"] = self.in_nucleus[:n_rounds]
@@ -159,33 +160,41 @@ class SteadyRoundEnd:
         torch.cuda.current_stream().wait_stream(self.capture_stream)
         return graph
 
-    def _compute(self, n_rounds: int, lockstep: Callable[[torch.Tensor], torch.Tensor] | None = None) -> None:
+    def _compute(self, n_rounds: int, lockstep: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor] | None = None) -> None:
         self._gather_states(n_rounds)
         forked = self._fork_nucleus(n_rounds)
         verify_tokens = self._decode_verify_rows(n_rounds)
-        if lockstep is not None:
-            verify_tokens = lockstep(verify_tokens)
         if forked:
             torch.cuda.current_stream().wait_stream(self.nucleus_stream)
         in_nucleus = self.in_nucleus[:n_rounds] if forked else None
+        if lockstep is not None:
+            verify_tokens = lockstep(verify_tokens, in_nucleus)
         outputs = {name: buffer[:n_rounds] for name, buffer in self.outputs.items()}
         # Each slot's next chain and stream position go back into the round states; its chain length stays k - 1, as a full round leaves it.
         finish_rounds(verify_tokens, self.pending[:n_rounds], in_nucleus, self.hyp_argmax[:n_rounds], self.draw_seed[:n_rounds], self.base_t[:n_rounds],
-                      self.uniforms, self.cdf, outputs, self.slots[:n_rounds], self.store.pending, self.store.base_t)
+                      self.uniforms, self.cdf, outputs, self.slots[:n_rounds], self.store.pending, self.store.base_t, self.real_outcome)
 
     def _gather_states(self, n_rounds: int) -> None:
         gather_rounds(self.slots[:n_rounds], self.store.pending, self.store.base_t, self.store.draw_seed, self.aux_stream, self.pending[:n_rounds],
                       self.base_t[:n_rounds], self.draw_seed[:n_rounds], self.values[:n_rounds])
 
-    def _lockstep(self, logits: torch.Tensor, starts: list[int] | None, n_rounds: int, verify_tokens: torch.Tensor) -> torch.Tensor:
-        """Every row's argmax (the verify rows' by torch, the hypothesis rows' by the split kernel) to the teacher, which hands
-        back the reference's hypothesis argmaxes and verify tokens to go on with."""
+    def _lockstep(self, logits: torch.Tensor, starts: list[int] | None, n_rounds: int, verify_tokens: torch.Tensor, in_nucleus: torch.Tensor | None) -> torch.Tensor:
+        """Every row's argmax (the verify rows' by torch, the hypothesis rows' by the split kernel) and each chain token's acceptance to the
+        teacher, which hands back the reference's hypothesis argmaxes, verify tokens and acceptance to go on with."""
         first_rows = on_device(starts, logits.device) if starts is not None else torch.arange(n_rounds, device=logits.device) * self.width
         round_logits = logits[first_rows[:, None] + torch.arange(self.width, device=logits.device)]
         verify_argmax = round_logits[:, : self.k].argmax(dim=-1)
-        row_argmax, verify_tokens = self.teacher.exchange(self.draw_seed[:n_rounds], self.base_t[:n_rounds], torch.cat([verify_argmax, self.hyp_argmax[:n_rounds]], 1),
-                                                          round_logits.amax(dim=-1), verify_tokens)
+        accepted = verify_tokens[:, :-1] == self.pending[:n_rounds]
+        if in_nucleus is not None:
+            accepted |= in_nucleus.bool()
+        row_argmax, verify_tokens, accepted = self.teacher.exchange(self.draw_seed[:n_rounds], self.base_t[:n_rounds],
+                                                                    torch.cat([verify_argmax, self.hyp_argmax[:n_rounds]], 1), round_logits.amax(dim=-1),
+                                                                    verify_tokens, accepted)
         self.hyp_argmax[:n_rounds].copy_(row_argmax[:, self.k :])
+        # The finish kernel accepts a chain token that matches the verify decode or lies in the nucleus: the whole acceptance in the nucleus
+        # slot makes it accept exactly what the reference accepted (under exact match the reference's verify tokens already do).
+        if in_nucleus is not None:
+            in_nucleus.copy_(accepted)
         return verify_tokens
 
     def _decode_verify_rows(self, n_rounds: int) -> torch.Tensor:

@@ -6,7 +6,8 @@ scheduler and paged KV cache. Every round computes what the real one computes, i
 verify decode and the acceptance test. **Only the outcome is replaced: the number of accepted tokens is drawn
 from a tokens/call distribution**, so throughput can be measured for any `k` and any acceptance profile
 without a checkpoint. Weights are random (`load_format="dummy"`) and prompts are random token ids, so nothing is
-downloaded.
+downloaded. Real mode (`--dataset`) instead runs a PTP export's own weights on real prompts, each round with its own
+outcome.
 
 ## Status
 
@@ -165,6 +166,130 @@ users at 16k and +18% at 8 users at 64k. The KV cache holds 58 users at 16k and 
 AR's 4-user cell at 64k (12.55 ms) is the wave dip `decode_splits.py` now removes, so the 4.18x there overstates PLM.
 With its better acceptance the 3B gains more from PLM than the 1.3B wherever attention or the weight read dominates, and
 it loses to AR at 1k context from 128 users, where the GEMMs are compute bound.
+
+### Measured: real checkpoints on GSM8K (round 6)
+
+Real mode (`--dataset`, see [Real mode](#real-mode) under Run) runs a PTP export with its own weights on real prompts,
+and every round keeps its own outcome. Setup: the board's 1.3B (`ptp-gpt2-voronoi-1.3b-stride16-without-midtraining-dpo-tulu3`)
+and 3B (`prakhar-dpo-ptp-3b-s16-lr5e-7-ep6-iter_0019980`) DPO exports, all 1319 GSM8K test prompts in the board's template
+(101 tokens on average), answer budget 512, stop at end-of-text, fp16, relaxed = nucleus 0.94. All prompts are submitted at
+once and `users` is how many run at a time. tok/s is every generated token over the timed pass's wall time, prefill and
+tail included. AR is the same export as plain Llama, sampled as the board's AR run (t = 1, top-k 128). Raw files:
+`/iopsstor/scratch/cscs/jcwill/plm-runs/r6-real/`. The measured tokens/call histograms (256 users) are
+`histograms/real-gh200-{1.3b,3b}-dpo-gsm8k-*`; the board's own for the same checkpoints are `histograms/plm-{1.3b,3b}-dpo-gsm8k-*`.
+
+Total tok/s in two leases (lease 1 / lease 2 where both ran it). PLM runs in fp16, as on the board. AR runs fp16 sampled
+in both leases, bf16 sampled (the board's AR dtype) in lease 1 and fp16 greedy in lease 2:
+
+| model | mode | 64 users | 256 users | 1319 users |
+|---|---|---|---|---|
+| 1.3B | AR fp16 sampled | 18679 / 20756 | 32573 / 35090 | 39170 / 41392 |
+| 1.3B | AR bf16 sampled | 19653 / – | 33044 / – | 39222 / – |
+| 1.3B | AR fp16 greedy | – / 19579 | – / 30568 | – / 35783 |
+| 1.3B | `k = 3` | 23141 / 23406 | 31119 / 31403 | 36596 / 36950 |
+| 1.3B | `k = 5` | 18910 / – | 21462 / – | 22896 / – |
+| 1.3B | `k = 10` | 9214 / 9323 | 9809 / 9871 | 9810 / 9876 |
+| 1.3B | `k = 10` exact | 7285 / – | 7716 / – | 7731 / – |
+| 3B | AR fp16 sampled | 13348 / 13472 | 22525 / 22895 | 26675 / 27779 |
+| 3B | AR bf16 sampled | 14476 / – | 23433 / – | 30553 / – |
+| 3B | AR fp16 greedy | – / 14168 | – / 23317 | – / 30972 |
+| 3B | `k = 3` | 13018 / 13077 | 15268 / 15416 | 16872 / 17374 |
+| 3B | `k = 5` | 9343 / – | 10352 / – | 10840 / – |
+| 3B | `k = 7` | 6672 / 6764 | 7289 / 7419 | 7458 / 7586 |
+| 3B | `k = 10` | 4527 / – | 4727 / – | 4727 / – |
+| 3B | `k = 10` exact | 3647 / – | 3809 / – | 3817 / – |
+
+`k = 3` over each AR baseline of the same lease:
+
+| model | users | over AR fp16 sampled (lease 1 / 2) | over AR bf16 sampled (lease 1) | over AR fp16 greedy (lease 2) |
+|---|---|---|---|---|
+| 1.3B | 64 | 1.24x / 1.13x | 1.18x | 1.20x |
+| 1.3B | 256 | 0.96x / 0.89x | 0.94x | 1.03x |
+| 1.3B | 1319 | 0.93x / 0.89x | 0.93x | 1.03x |
+| 3B | 64 | 0.98x / 0.97x | 0.90x | 0.92x |
+| 3B | 256 | 0.68x / 0.67x | 0.65x | 0.66x |
+| 3B | 1319 | 0.63x / 0.63x | 0.55x | 0.56x |
+
+fp16 sampled is the slowest AR for the 3B: at 1319 users bf16 sampled is 15% faster (24.7 against 28.4 ms a step, lease
+1) and fp16 greedy 11% faster (24.1 against 27.4 ms, lease 2). For the 1.3B bf16 sampled is 0-5% faster than fp16
+sampled, and fp16 greedy is 6-14% slower (35.8k against 41.4k tok/s at 1319 users, lease 2). Above `k = 3` only the
+1.3B's `k = 5` at 64 users comes near AR: 1.01x fp16 sampled, 0.96x bf16 sampled. At `k = 10` a step holds at most 149
+rounds (the 16384-token budget), so 256 and 1319 users run the same steps.
+
+Validation against the board, which ran the production decoder (`ptp_generate.py`) one request at a time; accuracy is
+the board's scorer:
+
+| run | accuracy, 256 users | board | tokens/call | board, first call kept (dropped) |
+|---|---|---|---|---|
+| 1.3B `k = 10` relaxed | 26.8% | 29.4%; 27.0-29.7% over the board's own `k` = 2-16 | 5.86 | 5.68 (5.78) |
+| 1.3B `k = 10` exact | 28.3% | 28.1% (`k` = 7 and 10) | 4.53 | 4.47 (4.52), 835 prompts |
+| 1.3B `k = 5` / `k = 3` relaxed | 27.8% / 29.3% | 29.0% (`k = 4`) / 28.4% (`k = 2`) | 4.01 / 2.72 | |
+| 1.3B AR bf16 / fp16 sampled | 25.8-27.8% / 26.4-27.5% | 27.7% (bf16) | | |
+| 1.3B AR fp16 greedy | 31.6-32.0% | – | | |
+| 3B `k = 7` relaxed | 38.0% | 37.4% | 5.37 | 5.40 (5.40), 948 prompts |
+| 3B `k = 10` relaxed | 40.3% | 37.3%; 37.3-38.4% over `k` = 2-16 | 6.55 | 6.56 (6.62) |
+| 3B `k = 10` exact | 38.3% | 37.2% (`k = 7`), 37.7% (`k = 10`) | 5.21 | 5.21 (5.25), 861 prompts |
+| 3B AR bf16 / fp16 sampled | 36.2-37.7% / 36.4-38.8% | 39.0% (bf16) | | |
+| 3B AR fp16 greedy | 39.0-39.2% | – | | |
+
+AR ranges are over the three user counts: vLLM's per-request seeds differ from the board's run, so sampled AR is another
+sample. Sampled AR is the like-for-like baseline, as on the board; greedy AR, which the board did not run, is listed for
+information. The board's tokens/call covers the prompts whose per-call record is complete
+(the count given where it is not all 1319); the bench's covers all 1319.
+
+- **Exact match reproduces the board's generations.** 1055 of the 1.3B's 1319 continuations are token for token the
+  production decoder's at every user count, and 1075 of the 3B's at 256 and 1319 users; the rest part at a near-tie
+  argmax. Exact output depends on `k` only through such fp16 near-ties: the board's own exact runs at `k = 7` and `k = 10`
+  agree on all 1319 continuations for the 1.3B but on 1124 for the 3B, and the bench's 3B at 64 users matches 1073 of
+  the board's `k = 7` ones and 1085 of its `k = 10` ones.
+- **Production's first call differs by model.** It runs on a chain the prefill drafted, where the bench runs a one-row
+  round that it does not count. For the 1.3B it accepts 0.34 (exact) / 0.38 (relaxed) tokens on average at `k = 10`, and
+  the tokens/call match once it is dropped: on the 667 identical exact continuations with a complete board record, 4.61
+  against the board's 4.56 kept and 4.62 dropped. For the 3B it accepts 2.05 (exact) / 2.55 (relaxed) at `k = 10` and
+  4.66 at relaxed `k = 7`, and the bench matches the board with it kept: on the 710 identical exact continuations, 5.32
+  against the board's 5.31 kept and 5.36 dropped.
+- **Relaxed output depends on where rounds start.** An accepted chain token is a hypothesis argmax, not what the verify
+  decode would have drawn. The bench's rounds start one position later than production's, so its relaxed generations
+  part from the board's after a median of 14 (3B) to 17 (1.3B) tokens at `k = 10` and are another sample; the board's
+  own relaxed accuracy moves over a similar range with `k` alone.
+- **Generations reproduce at the same user count, not across user counts.** At the same count the second lease gives
+  the same 1319 generations (1.3B `k = 3` and `k = 10`, 3B `k = 3` and `k = 7`, 1.3B sampled AR; the 3B's sampled AR
+  only 1160-1177), and the eager teacher-recording runs (1.3B `k = 5` and `k = 10`, 256 users) match the 256-user runs
+  on all 1319. Another user count changes the batch shapes, so fp16 near-ties flip; identical continuations of 1319:
+
+| run | 1.3B, 64 vs 256 / 256 vs 1319 users | 3B, 64 vs 256 / 256 vs 1319 users |
+|---|---|---|
+| `k = 3` relaxed | 1089 / 1304 | 1096 / 1309 |
+| `k = 5` relaxed | 1301 / 1307 | 1300 / 1310 |
+| `k = 7` relaxed | – | 1306 / 1318 |
+| `k = 10` relaxed | 1209 / 1319 | 1202 / 1319 |
+| `k = 10` exact | 1202 / 1319 | 1195 / 1319 |
+| AR fp16 greedy | 1154 / 1187 | 1185 / 1189 |
+| AR fp16, bf16 sampled | 0 / 0 | 0 / 0 |
+
+Real against synthetic: the synthetic bench at prompt 100 (the GSM8K prompts' mean) and generate 264, drawing from the
+measured histogram, overestimates real e2e tok/s the more, the cheaper a step is. 264 is the board's 1.3B mean answer,
+not these runs': they average 271-276 generated tokens (1.3B PLM), 284-289 (1.3B AR) and 312-319 (3B), so the 3B's
+synthetic runs generate 15-17% fewer tokens than its real ones. The synthetic runs are from lease 2 and the real ones from lease 1; lease 2's real AR was faster for the 1.3B, so
+with same-lease real numbers the AR rows read -31% / -44% (1.3B) and -21% / -31% (3B), and the PLM rows move by at
+most a point. Real traffic adds the same fixed costs to every
+step: requests of a few to 512 tokens finish and arrive all the time, prefill shares the steps, and the tail runs with
+few users.
+
+| model, mode | synthetic, 64 / 256 users | real, 64 / 256 users | real vs synthetic |
+|---|---|---|---|
+| 1.3B, `k = 3` | 32.6k / 38.2k | 23.1k / 31.1k | -29% / -19% |
+| 1.3B, `k = 5` | 22.5k / 25.0k | 18.9k / 21.5k | -16% / -14% |
+| 1.3B, `k = 10` | 10.0k / 10.6k | 9.2k / 9.8k | -8% / -7% |
+| 1.3B, AR | 30.0k / 62.3k | 18.7k / 32.6k | -38% / -48% |
+| 3B, `k = 3` | 15.7k / 18.4k | 13.0k / 15.3k | -17% / -17% |
+| 3B, `k = 5` | 10.8k / 11.7k | 9.3k / 10.4k | -14% / -12% |
+| 3B, `k = 7` | 7.7k / 8.1k | 6.7k / 7.3k | -13% / -11% |
+| 3B, `k = 10` | 5.1k / 5.2k | 4.5k / 4.7k | -11% / -9% |
+| 3B, AR | 17.1k / 33.1k | 13.3k / 22.5k | -22% / -32% |
+
+Real numbers are the first lease's, AR fp16 sampled. AR loses the most, so PLM's ratio to AR on real traffic is better
+than the synthetic sweep's, though sampled AR still wins from 256 users for the 1.3B and every AR from 64 for the 3B.
 
 ## What the numbers say
 
@@ -374,6 +499,7 @@ uv run python bench.py --ar --users 1 16 64 256 --prompt-length 1000            
 | `--block-size` | KV block size: 128 when `max_model_len` is 2048 or more, else 64 |
 | `--seqs-from-memory` | cap `max_num_seqs` (and the round graphs) at the users the memory budget could hold as KV (default on; 16k: 115 instead of 1024) |
 | `--gpu-memory-utilization` | 0.9, and 0.925 from a `max_model_len` of 8192 when `--seqs-from-memory` is on (both modes alike) |
+| `--dataset`, `--prompt-count`, `--generations`, `--histogram-out`, `--ar-temperature`, `--ar-top-k` | real mode ([below](#real-mode)) |
 
 Environment switches, for checks and A/Bs (every default is the fast path):
 
@@ -390,6 +516,35 @@ Environment switches, for checks and A/Bs (every default is the fast path):
 | `PLM_DECODE_SPLITS` | `0` keeps vLLM's own KV split count for AR's FlashAttention 3 decode (default: the fewest splits of at least 4096 keys that fill the last SM wave to 90%: it changes 20-28 users at 64k and 24-40 at 16k) |
 | `PLM_NANO_BATCH` | `0` keeps one batch per step; `force` splits every FULL-graph step of two or more requests into two nano-batches on two streams (default: 64 or more requests and 1024 or more rows at a `max_model_len` of 8192 or more) |
 | `PLM_TEACHER` | `record:PATH` or `replay:PATH`, the lockstep teacher (set by `parity.py --teacher`) |
+| `PLM_REAL_OUTCOME` | `1` keeps each round's own outcome instead of the draw (set by `--dataset`) |
+
+### Real mode
+
+```bash
+uv run python bench.py --k 10 --model <PTP export> --dataset gsm8k/prompts.json --generate 512 --users 64 256 max \
+                       --generations runs/plm-k10.json --histogram-out runs/plm-k10-histogram.json --out runs/plm-k10-bench.json
+uv run python bench.py --ar --model <PTP export> --dataset gsm8k/prompts.json --generate 512 --users 64 256 max --generations runs/ar.json
+scripts/real_gsm8k.sh EXPORT TAG OUT_DIR k10-relaxed k3-relaxed ar     # one engine per spec (the specs are listed in its header)
+```
+
+| flag | meaning |
+| --- | --- |
+| `--dataset` | a JSON list of prompt strings; switches real mode on (without it nothing changes) |
+| `--prompt-count` | the first N prompts (default all) |
+| `--generate` | the answer budget; every request also stops at end-of-text |
+| `--users` | how many requests run at a time, at most `--max-num-seqs`; all prompts are submitted at once, and `max` is all of them |
+| `--generations` | the timed pass's generations in `ptp_generate.py`'s results format, one file per user count (`-u<users>`), for the board's `lmeval_suite/score.py` |
+| `--histogram-out` | PTP: the measured tokens/call histogram, one file per user count |
+| `--ar-temperature`, `--ar-top-k` | AR's sampling (default 1 and 128, the board's AR) |
+
+The export's weights are loaded (`load_format="auto"`), and prompts are tokenized as `ptp_generate.py` does. Each round's
+`num_correct` is the model's own (`PLM_REAL_OUTCOME=1`, set by bench.py). AR runs the export as plain Llama
+(`PTPBackboneForCausalLM`). `max_model_len` is sized for the longest prompt, and the users the KV cache holds at that
+length are not a cap, since most requests are far shorter; preemptions are reported. Each user count runs every prompt twice, and the prefix cache is cleared before the timed pass. The prefill's
+token and the one-row first round are not calls. `ms/call` is the mean of every step, and both tok/s columns are e2e.
+With `PLM_TEACHER=record:PATH` the teacher also records each round's acceptance; a replay reports `accept_agreement` and
+the tokens/call its own acceptance would give on the reference's inputs (`own_tokens_per_call`), and refuses a reference
+recorded without acceptance (one made before real mode).
 
 ### What bench.py reports
 
@@ -435,6 +590,8 @@ Not real:
   logits are, so its cost does not depend on them.
 - **The tokens.** They mean nothing; only the counts matter.
 
+Real mode (`--dataset`) makes all three real: a PTP export's weights, real prompts, and each round's own outcome.
+
 ### Default acceptance
 
 `histograms/plm-1.3b-sft-relaxed-k10.json` is the tokens/call histogram of the 1.3B PLM post-trained checkpoint
@@ -451,6 +608,7 @@ Both histograms are censored at their own `k`: the last bin is `P(tokens/call >=
 | file | role |
 | --- | --- |
 | `bench.py` | the benchmark |
+| `real.py`, `scripts/real_gsm8k.sh` | bench.py's real mode (a PTP export on real prompts, each round's own outcome), and its GSM8K runs |
 | `parity.py` | the correctness gate: token parity against a reference, or lockstep teacher replay |
 | `plm_batch_bench/acceptance.py` | the tokens/call distribution, and the per-round draw |
 | `plm_batch_bench/round.py`, `batched.py`, `state.py` | round state per request slot, what each request does in a step, the step's inputs and attention metadata |
@@ -473,6 +631,7 @@ Both histograms are censored at their own `k`: the last bin is `P(tokens/call >=
 | `scripts/overlap_probe.py`, `gemm_tiles.py` | attention beside GEMMs on two streams, and GEMM tiles at 480-2880 rows with their energy, outside the engine |
 | `scripts/table.py`, `latex_table.py` | markdown tables and the table image from a directory of bench JSON |
 | `scripts/cluster/` | for CSCS clariden. `cssh`, `sync`: ssh and rsync through the jump host. `launch`: one command on an exclusively leased GH200 of a holder job. `abab`: an interleaved A/B on one GPU. `grid`: the context x users grid, one GPU per context |
+| `histograms/` | tokens/call histograms: `plm-1.3b-sft-*` (the default), the board's GSM8K runs of the 1.3B and 3B DPO checkpoints (`plm-{1.3b,3b}-dpo-gsm8k-*`), and real mode's on GH200 (`real-gh200-*`) |
 | `sweeps/gh200/` | the final `k` sweep and AR, one JSON per mode, `k` and context |
 | `baseline/gh200/` | the starting point's tables (synchronous scheduling, FlexAttention) |
 

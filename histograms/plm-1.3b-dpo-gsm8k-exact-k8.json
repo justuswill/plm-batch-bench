@@ -1,0 +1,24 @@
+{
+ "tokens_per_call": {
+  "1": 12591,
+  "2": 5827,
+  "3": 4224,
+  "4": 3375,
+  "5": 2795,
+  "6": 2400,
+  "7": 1989,
+  "8": 12247
+ },
+ "source": "/home/jcwill/Projects/megatron-lm-research-baseline/_research/results/runs/best_dpo/ksweep/raw/dpo-ptp-1.3b-s16-fast-exact-k8.json",
+ "checkpoint": "/extra/ucibdl1/jcwill/checkpoints/ptp-hf/ptp-gpt2-voronoi-1.3b-stride16-without-midtraining-dpo-tulu3",
+ "match": "exact",
+ "k": 8,
+ "prompts_covered": 706,
+ "prompts_total": 1319,
+ "max_tokens": 512,
+ "dtype": "float16",
+ "mode": "fast",
+ "calls": 45448,
+ "mean_tokens_per_call": 4.195806196092238,
+ "aggregate_tokens_per_call_all_prompts": 4.2460368679816485
+}

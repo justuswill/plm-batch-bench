@@ -7,6 +7,7 @@
 Weights are random and prompts are random token ids, so nothing is downloaded. Each user count runs twice on
 the same prompts: a warm pass (prefix cache, compilation, Triton autotuning for this batch shape), then the
 timed pass. ms/call is the measured wall time of an engine step in the timed pass's steady state.
+``--dataset`` is the real mode instead (real.py): a PTP export on real prompts, each round with its own outcome.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import random
 import time
 from pathlib import Path
 
+import real
+
 REPO = Path(__file__).resolve().parent
 DEFAULT_HISTOGRAM = REPO / "histograms" / "plm-1.3b-sft-relaxed-k10.json"
 ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
@@ -25,6 +28,7 @@ DRAFTS = "vllm:spec_decode_num_drafts"
 PREEMPTIONS = "vllm:num_preemptions"
 LONG_CONTEXT, LONG_CONTEXT_BLOCK_SIZE, SHORT_CONTEXT_BLOCK_SIZE = 2048, 128, 64
 MAX_USERS = 0
+DEFAULT_MAX_NUM_SEQS = 1024
 MEMORY_UTILIZATION, LONG_CONTEXT_MEMORY_UTILIZATION, LONG_CONTEXT_MEMORY_MIN_LEN = 0.9, 0.925, 8192
 RELAXED_NUCLEUS = 0.94     # the post-trained setting's relaxed rule, the one the default histogram was measured under
 
@@ -36,13 +40,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", type=Path, default=REPO / "models" / "plm-1.3b", help="a directory holding a PTP config.json")
     parser.add_argument("--k", type=int, default=10, help="future tokens per round: k verify rows, k blocks of k, width k*k + k")
     parser.add_argument("--tokens-per-call", default=str(DEFAULT_HISTOGRAM), help="histogram JSON, or comma-separated weights for 1, 2, ... tokens/call")
-    parser.add_argument("--match", choices=("relaxed", "exact"), default="relaxed", help="the acceptance test each round computes before its outcome is replaced by the draw")
+    parser.add_argument("--match", choices=("relaxed", "exact"), default="relaxed", help="the acceptance test each round computes; the draw replaces its outcome except in real mode")
     parser.add_argument("--ar", action="store_true", help="plain autoregression instead of PTP")
     parser.add_argument("--users", type=user_count, nargs="+", default=[1, 8, 32, 128, 256], help="batch sizes; 'max' is as many as the KV cache holds")
     parser.add_argument("--prompt-length", type=int, default=1000)
     parser.add_argument("--generate", type=int, default=128, help="tokens generated per user")
     parser.add_argument("--token-budget", type=int, default=16384, help="max_num_batched_tokens, rounded up to whole rounds; a step holds at most budget / width rounds")
-    parser.add_argument("--max-num-seqs", type=int, default=1024)
+    parser.add_argument("--max-num-seqs", type=int, help=f"default {DEFAULT_MAX_NUM_SEQS}; in real mode the number of prompts")
     parser.add_argument("--seqs-from-memory", action=argparse.BooleanOptionalAction, default=True,
                         help="cap max_num_seqs at the users the memory budget could hold as KV, and the round graphs with it")
     parser.add_argument("--block-size", type=int, help=f"KV block size; default {LONG_CONTEXT_BLOCK_SIZE} from a max_model_len of {LONG_CONTEXT}, else {SHORT_CONTEXT_BLOCK_SIZE}")
@@ -55,7 +59,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--round-graphs", action=argparse.BooleanOptionalAction, default=True,
                         help="PTP: capture CUDA graphs for whole numbers of rounds up to the token budget, not only up to 512 tokens")
     parser.add_argument("--out", type=Path, help="write the results here as JSON")
+    parser.add_argument("--dataset", type=Path, help="real mode (real.py): a JSON list of prompt strings; --model is a PTP export whose weights are loaded, "
+                                                     "--generate the budget, and each round keeps its own outcome")
+    parser.add_argument("--prompt-count", type=int, help="real mode: the first N prompts of --dataset (default all)")
+    parser.add_argument("--generations", type=Path, help="real mode: per-prompt generations in ptp_generate.py's results format, one file per user count (-u<users>)")
+    parser.add_argument("--histogram-out", type=Path, help="real mode, PTP: the measured tokens/call histogram, one file per user count (-u<users>)")
+    parser.add_argument("--ar-temperature", type=float, default=1.0, help="real mode, AR: sampling temperature (the board's AR run samples at 1)")
+    parser.add_argument("--ar-top-k", type=int, default=128, help="real mode, AR: top-k (the board's AR run uses 128)")
     args = parser.parse_args()
+    args.real_dataset = real.configure(args) if args.dataset else None
+    args.max_num_seqs = args.max_num_seqs or DEFAULT_MAX_NUM_SEQS
     args.block_size = args.block_size or default_block_size(engine_max_model_len(args, round_width(args)))
     args.gpu_memory_utilization = args.gpu_memory_utilization or default_memory_utilization(args, args.prompt_length + args.generate)
     return args
@@ -102,12 +115,13 @@ def build_engine(args: argparse.Namespace, width: int):
     max_model_len = engine_max_model_len(args, width)
     max_num_seqs = min(args.max_num_seqs, users_memory_could_hold(args, max_model_len)) if getattr(args, "seqs_from_memory", True) else args.max_num_seqs
     token_budget = schedulable_budget(args.token_budget, width, max_num_seqs, max_model_len)
-    common = dict(model=str(args.model), load_format="dummy", skip_tokenizer_init=True, dtype=args.dtype, max_model_len=max_model_len,
+    is_real = getattr(args, "real_dataset", None) is not None
+    common = dict(model=str(args.model), load_format="auto" if is_real else "dummy", skip_tokenizer_init=True, dtype=args.dtype, max_model_len=max_model_len,
                   max_num_seqs=max_num_seqs, max_num_batched_tokens=token_budget, gpu_memory_utilization=args.gpu_memory_utilization,
                   block_size=args.block_size, enable_prefix_caching=True, async_scheduling=args.async_scheduling, disable_log_stats=False, enforce_eager=args.eager,
                   hf_overrides={"max_position_embeddings": max_model_len})
     if args.ar:
-        common["hf_overrides"]["architectures"] = ["LlamaForCausalLM"]
+        common["hf_overrides"]["architectures"] = ["PTPBackboneForCausalLM" if is_real else "LlamaForCausalLM"]
         return LLM(**common)
     if args.round_graphs:
         common["compilation_config"] = {"cudagraph_capture_sizes": round_capture_sizes(width, token_budget, max_num_seqs)}
@@ -301,33 +315,53 @@ def print_row(row: dict) -> None:
           f"{row['steady_steps']:>6d}/{row['steps']:<5d} {row['preemptions']:>7d} {row['device_used_gib']:>8.1f} {row['torch_reserved_gib']:>6.1f}", flush=True)
 
 
-def main() -> None:
-    args = parse_args()
-    from plm_batch_bench.acceptance import ENV, expected_tokens_per_call, load_tokens_per_call
+def measure_real(llm, timer: StepTimer, emission_log: real.EmissionLog | None, users: int, args: argparse.Namespace, width: int) -> dict:
+    row, records = real.measure(llm, timer, emission_log, users, args.real_dataset, args, width)
+    real.save(args, row, records)
+    return row | {"device_used_gib": device_used_gib(), "torch_reserved_gib": torch_reserved_gib()}
+
+
+def set_acceptance_environment(args: argparse.Namespace) -> float:
+    """The plugin's acceptance settings, read in the engine; returns the expected tokens/call of the draw."""
+    from plm_batch_bench.acceptance import ENV, REAL_OUTCOME_ENV, expected_tokens_per_call, load_tokens_per_call
     from plm_batch_bench.sampler import NUCLEUS_ENV
 
-    weights = load_tokens_per_call(args.tokens_per_call)
     os.environ[ENV] = args.tokens_per_call
     if args.match == "relaxed":
         os.environ[NUCLEUS_ENV] = str(RELAXED_NUCLEUS)
+    if args.real_dataset is not None:
+        os.environ[REAL_OUTCOME_ENV] = "1"
+    return 1.0 if args.ar else expected_tokens_per_call(load_tokens_per_call(args.tokens_per_call), args.k)
+
+
+def print_setup(llm, args: argparse.Namespace, width: int, capacity: int, expected: float) -> None:
+    mode = "AR" if args.ar else f"PTP k={args.k} (width {width}), {args.match} match"
+    outcome = f"{len(args.real_dataset.texts)} real prompts, each round's own outcome" if args.real_dataset is not None else f"expected tokens/call {expected:.2f}"
+    print(f"{mode}, prompt {args.prompt_length}, generate {args.generate}: KV holds {capacity} users ({kv_cache_tokens(llm)} tokens); {outcome}", flush=True)
+
+
+def main() -> None:
+    args = parse_args()
+    expected = set_acceptance_environment(args)
+    is_real = args.real_dataset is not None
     width = round_width(args)
     llm = build_engine(args, width)
     timer = StepTimer(llm)
+    emission_log = real.EmissionLog(llm) if is_real and not args.ar else None
     vocab_size = int(llm.llm_engine.vllm_config.model_config.hf_config.vocab_size)
     capacity = kv_capacity_users(llm, args)
-    expected = 1.0 if args.ar else expected_tokens_per_call(weights, args.k)
-    print(f"{'AR' if args.ar else f'PTP k={args.k} (width {width}), {args.match} match'}, prompt {args.prompt_length}, generate {args.generate}: "
-          f"KV holds {capacity} users ({kv_cache_tokens(llm)} tokens); expected tokens/call {expected:.2f}", flush=True)
+    print_setup(llm, args, width, capacity, expected)
     print(HEADER)
     rows = []
-    for users in resolve_users(llm, args.users, capacity):
-        if users > capacity:
+    # Real requests are far shorter than max_model_len, so the KV cache holds more of them than ``capacity``; preemptions are reported.
+    for users in resolve_users(llm, args.users, args.max_num_seqs if is_real else capacity):
+        if users > capacity and not is_real:
             print(f"{users:>6d} skipped: KV holds {capacity}", flush=True)
             continue
-        rows.append(measure(llm, timer, users, args, vocab_size, width, expected))
+        rows.append(measure_real(llm, timer, emission_log, users, args, width) if is_real else measure(llm, timer, users, args, vocab_size, width, expected))
         print_row(rows[-1])
     if args.out:
-        args.out.write_text(json.dumps({"args": {key: str(value) for key, value in vars(args).items()}, "kv_capacity_users": capacity,
+        args.out.write_text(json.dumps({"args": {key: str(value) for key, value in vars(args).items() if key != "real_dataset"}, "kv_capacity_users": capacity,
                                         "expected_tokens_per_call": expected, "rows": rows}, indent=1))
 
 

@@ -232,7 +232,7 @@ def gather_rounds(slots: torch.Tensor, store_pending: torch.Tensor, store_base_t
 def _finish_rounds_kernel(verify_tokens_ptr, pending_ptr, in_nucleus_ptr, hyp_argmax_ptr, draw_seed_ptr, base_t_ptr, uniforms_ptr, cdf_ptr,
                           sampled_ptr, num_sampled_ptr, num_rejected_ptr, model_num_correct_ptr, num_correct_ptr, next_pending_ptr, next_base_t_ptr,
                           slots_ptr, store_pending_ptr, store_base_t_ptr,
-                          table_size, K: tl.constexpr, WIDTH: tl.constexpr, USE_NUCLEUS: tl.constexpr, LANES: tl.constexpr):
+                          table_size, K: tl.constexpr, WIDTH: tl.constexpr, USE_NUCLEUS: tl.constexpr, REAL_OUTCOME: tl.constexpr, LANES: tl.constexpr):
     round_index = tl.program_id(0)
     lane = tl.arange(0, LANES)
     chain = lane < K - 1
@@ -242,13 +242,17 @@ def _finish_rounds_kernel(verify_tokens_ptr, pending_ptr, in_nucleus_ptr, hyp_ar
     if USE_NUCLEUS:
         accepted = accepted | (tl.load(in_nucleus_ptr + round_index * (K - 1) + lane, mask=chain, other=0) != 0)
     # cumprod(accepted).sum(): the number of leading accepted chain tokens.
-    tl.store(model_num_correct_ptr + round_index, tl.min(tl.where(chain & ~accepted, lane, K - 1)).to(tl.int64))
+    model_num_correct = tl.min(tl.where(chain & ~accepted, lane, K - 1)).to(tl.int64)
+    tl.store(model_num_correct_ptr + round_index, model_num_correct)
 
     base_t = tl.load(base_t_ptr + round_index)
-    uniform = tl.load(uniforms_ptr + (tl.load(draw_seed_ptr + round_index) * 40503 + base_t * 7919) % table_size)
-    # searchsorted(cdf, uniform, right=True) counts the cdf entries at or below the uniform.
-    cdf = tl.load(cdf_ptr + lane, mask=lane < K, other=float("inf"))
-    num_correct = tl.minimum(tl.sum((cdf <= uniform).to(tl.int64)), K - 1)
+    if REAL_OUTCOME:
+        num_correct = model_num_correct
+    else:
+        uniform = tl.load(uniforms_ptr + (tl.load(draw_seed_ptr + round_index) * 40503 + base_t * 7919) % table_size)
+        # searchsorted(cdf, uniform, right=True) counts the cdf entries at or below the uniform.
+        cdf = tl.load(cdf_ptr + lane, mask=lane < K, other=float("inf"))
+        num_correct = tl.minimum(tl.sum((cdf <= uniform).to(tl.int64)), K - 1)
     tl.store(num_correct_ptr + round_index, num_correct)
     tl.store(next_base_t_ptr + round_index, base_t + num_correct + 1)
     slot = tl.load(slots_ptr + round_index)
@@ -267,15 +271,15 @@ def _finish_rounds_kernel(verify_tokens_ptr, pending_ptr, in_nucleus_ptr, hyp_ar
 
 def finish_rounds(verify_tokens: torch.Tensor, pending: torch.Tensor, in_nucleus: torch.Tensor | None, hyp_argmax: torch.Tensor, draw_seed: torch.Tensor,
                   base_t: torch.Tensor, uniforms: torch.Tensor, cdf: torch.Tensor, outputs: dict[str, torch.Tensor], slots: torch.Tensor,
-                  store_pending: torch.Tensor, store_base_t: torch.Tensor) -> None:
+                  store_pending: torch.Tensor, store_base_t: torch.Tensor, real_outcome: bool) -> None:
     """One program per round: what ``RoundSampler._rounds`` computes after the verify decode, written into ``outputs``; each round's
-    next chain and stream position also into the round states at its slot."""
+    next chain and stream position also into the round states at its slot. ``real_outcome`` keeps the model's own count instead of the draw."""
     n_rounds, k = verify_tokens.shape
     width = k * k + k
     _finish_rounds_kernel[(n_rounds,)](verify_tokens, pending, in_nucleus if in_nucleus is not None else pending, hyp_argmax, draw_seed, base_t, uniforms, cdf,
                                        outputs["sampled"], outputs["num_sampled"], outputs["num_rejected"], outputs["model_num_correct"], outputs["num_correct"],
                                        outputs["next_pending"], outputs["next_base_t"], slots, store_pending, store_base_t, uniforms.shape[0],
-                                       K=k, WIDTH=width, USE_NUCLEUS=in_nucleus is not None, LANES=triton.next_power_of_2(k), num_warps=1)
+                                       K=k, WIDTH=width, USE_NUCLEUS=in_nucleus is not None, REAL_OUTCOME=real_outcome, LANES=triton.next_power_of_2(k), num_warps=1)
 
 
 __all__ = ["split_round_logits", "nucleus", "assignment_argmin", "gather_rounds", "finish_rounds"]

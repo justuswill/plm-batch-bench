@@ -137,7 +137,7 @@ def base_round_end(scheme: torch.nn.Module, weight: torch.Tensor, logits: torch.
     if threshold is not None:
         accepted = accepted | in_nucleus
     model_num_correct = accepted.to(torch.int64).cumprod(dim=1).sum(dim=1)
-    num_correct = acceptance.num_correct(torch.stack([state.draw_seed for state in states]), bases, n_hyp)
+    num_correct = acceptance.num_correct(torch.stack([state.draw_seed for state in states]), bases, n_hyp, model_num_correct)
     sampled = torch.full((len(states), width), -1, dtype=torch.long, device=device)
     columns = torch.arange(pending.shape[1], device=device)
     sampled[:, : pending.shape[1]] = torch.where(columns < num_correct[:, None], pending, -1)

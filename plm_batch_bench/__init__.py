@@ -13,7 +13,8 @@ def register() -> None:
     from .config import PTPConfig
 
     AutoConfig.register("ptp", PTPConfig, exist_ok=True)
-    if "PTPForCausalLM" not in ModelRegistry.get_supported_archs():
-        ModelRegistry.register_model("PTPForCausalLM", "plm_batch_bench.model:PTPForCausalLM")
+    for architecture in ("PTPForCausalLM", "PTPBackboneForCausalLM"):
+        if architecture not in ModelRegistry.get_supported_archs():
+            ModelRegistry.register_model(architecture, f"plm_batch_bench.model:{architecture}")
     patches.install()
     parity_weights.install()

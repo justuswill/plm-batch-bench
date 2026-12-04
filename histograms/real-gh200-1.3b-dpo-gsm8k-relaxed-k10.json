@@ -1,0 +1,37 @@
+{
+ "tokens_per_call": {
+  "1": 8784,
+  "2": 6123,
+  "3": 5434,
+  "4": 4852,
+  "5": 4275,
+  "6": 3723,
+  "7": 3469,
+  "8": 3149,
+  "9": 2647,
+  "10": 18107
+ },
+ "clipped_tokens_per_call": {
+  "1": 8796,
+  "2": 6128,
+  "3": 5436,
+  "4": 4853,
+  "5": 4274,
+  "6": 3727,
+  "7": 3470,
+  "8": 3150,
+  "9": 2645,
+  "10": 18084
+ },
+ "source": "plm-batch-bench real mode, GH200",
+ "checkpoint": "/iopsstor/scratch/cscs/jcwill/plm-models/dpo-ptp-1.3b-s16",
+ "match": "relaxed",
+ "k": 10,
+ "dtype": "float16",
+ "users": 256,
+ "prompts_covered": 1319,
+ "max_tokens": 512,
+ "calls": 60563,
+ "mean_tokens_per_call": 5.858709112824662,
+ "clipped_mean_tokens_per_call": 5.855703977676139
+}

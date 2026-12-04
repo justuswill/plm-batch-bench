@@ -1,5 +1,6 @@
-"""A PTP model under vLLM: Llama plus the checkpoint's auxiliary scheme. Weights are random (``load_format="dummy"``)."""
+"""A PTP model under vLLM: Llama plus the checkpoint's auxiliary scheme. Weights are random (``load_format="dummy"``), or a PTP export's."""
 
+from collections.abc import Iterable
 from typing import Any
 
 import torch
@@ -12,6 +13,15 @@ from .pdl import enable_inductor_pdl
 from .rope_kv import fuse_rope_and_kv_write
 from .round_inputs import RoundInputs
 from .state import PTPModelState
+
+AUXILIARY_PREFIX = "auxiliary_scheme."
+
+
+class PTPBackboneForCausalLM(LlamaForCausalLM):
+    """A PTP export run as the plain Llama it is under autoregression: its auxiliary tensors, which only rounds read, are dropped at load."""
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return super().load_weights((name, weight) for name, weight in weights if not name.startswith(AUXILIARY_PREFIX))
 
 
 class PTPForCausalLM(LlamaForCausalLM):
